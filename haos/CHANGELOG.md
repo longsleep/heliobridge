@@ -1,0 +1,6 @@
+# Changelog
+
+## 0.10.0
+
+The first release as a Home Assistant app. What changed in heliobridge itself:
+https://github.com/longsleep/heliobridge/releases/tag/v0.10.0

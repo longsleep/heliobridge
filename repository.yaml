@@ -1,0 +1,4 @@
+# The Home Assistant app store entry for this repository. The app itself is in haos/.
+name: Heliobridge
+url: https://github.com/longsleep/heliobridge
+maintainer: Simon Eisenmann

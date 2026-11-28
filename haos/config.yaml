@@ -1,0 +1,61 @@
+# Heliobridge as a Home Assistant app.
+#
+# The image is the release image, unchanged. It runs unprivileged, so it cannot read /data/options.json;
+# heliobridge asks the Supervisor's API for its options and the broker instead, at the two URLs below.
+#
+# `version` is the image tag the Supervisor pulls. The release workflow proposes each bump as a pull request
+# once the image exists; merging it is what releases the app.
+name: Heliobridge
+version: "0.10.0"
+slug: heliobridge
+description: Local bridge for Growatt NEXA / NOAH batteries, published to MQTT
+url: https://github.com/longsleep/heliobridge
+arch:
+  - aarch64
+  - amd64
+image: ghcr.io/longsleep/heliobridge
+startup: application
+# /tmp in memory: the state directory, the generated certificate and the control socket.
+tmpfs: true
+services:
+  - mqtt:need
+map:
+  - type: ssl
+    read_only: true
+environment:
+  SUPERVISOR_OPTIONS_URL: http://supervisor/addons/self/options/config
+  SUPERVISOR_MQTT_SERVICE_URL: http://supervisor/services/mqtt
+  HELIOBRIDGE_CERT_DIR: /ssl
+  HELIOBRIDGE_CONTROL_SOCKET: /tmp/heliobridge-control.sock
+# heliobridge's own probe on the device port, answered from any address. A tcp:// check would reach the TLS
+# path and log a failed handshake every time.
+watchdog: http://[HOST]:[PORT:7006]/healthz
+ports:
+  7006/tcp: 7006
+ports_description:
+  7006/tcp: Where the device connects
+options:
+  allow_writes: true
+  cloud_relay: true
+  relay_mode: controls
+  # DNS4EU unfiltered and Quad9 unfiltered, so the relay finds the real cloud even when a DNS override for
+  # the device also answers Home Assistant.
+  cloud_resolver: 86.54.11.100,9.9.9.10
+  slots: 1
+  log_level: info
+schema:
+  allow_writes: bool
+  allow_power_plus: bool?
+  cloud_relay: bool
+  relay_mode: list(full|controls|observer)
+  cloud_resolver: str?
+  allow_from: str?
+  allow_devices: str?
+  slots: int(1,9)
+  offline_after: int(1,3600)?
+  mqtt_url: str?
+  mqtt_user: str?
+  mqtt_password: password?
+  tls_cert: str?
+  tls_key: str?
+  log_level: str?
