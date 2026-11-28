@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Heliobridge">
+  <title>Heliobridge</title>
+  <!-- heliobind's ground and sun, over an arch bridge. Source for icon.png and logo.png. -->
+  <rect width="64" height="64" rx="14" fill="#1f6feb"/>
+  <circle cx="45" cy="15" r="6" fill="#fff"/>
+  <path d="M8 30h48" fill="none" stroke="#fff" stroke-width="4" stroke-linecap="round"/>
+  <path d="M10 50Q32 26 54 50" fill="none" stroke="#fff" stroke-width="4" stroke-linecap="round"/>
+  <path d="M20 30v11.5M32 30v8M44 30v11.5" fill="none" stroke="#fff" stroke-width="3" stroke-linecap="round" opacity="0.6"/>
+</svg>

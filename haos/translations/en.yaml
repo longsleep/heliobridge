@@ -1,0 +1,69 @@
+configuration:
+  allow_writes:
+    name: Allow writes
+    description: >-
+      Offer the device's settings as controls in Home Assistant. Off publishes every setting read-only and
+      accepts no commands, for running alongside another controller.
+  allow_power_plus:
+    name: Allow Power+
+    description: >-
+      Let Home Assistant switch Power+ on and off. Off shows it read-only.
+  cloud_relay:
+    name: Relay to the vendor cloud
+    description: >-
+      Pass the device's traffic on to the Growatt cloud, so the vendor app keeps working. Off leaves the cloud
+      out entirely.
+  relay_mode:
+    name: Relay mode
+    description: >-
+      How much the cloud may change while relaying. controls - the vendor app can change slots, output power,
+      charge limits and the switches, but not the device's network settings or clock. observer - the app
+      shows everything and changes nothing. full - the app works as if this bridge were not here, including
+      the device's network settings.
+  cloud_resolver:
+    name: Cloud name servers
+    description: >-
+      Name servers the relay looks the cloud up through, comma-separated. They keep a DNS override for the
+      device from sending the relay back to this bridge. Clear it to use the system's resolver.
+  allow_from:
+    name: Allowed device addresses
+    description: >-
+      Addresses and networks the device may connect from, comma-separated, such as 192.168.2.0/24. Empty
+      accepts any.
+  allow_devices:
+    name: Allowed device serials
+    description: Device serial numbers to serve, comma-separated. Empty serves any.
+  slots:
+    name: Schedule slots
+    description: How many of the device's nine schedule slots to show in Home Assistant.
+  offline_after:
+    name: Offline after (seconds)
+    description: >-
+      Seconds without a reading before the device is shown unavailable. Readings arrive every five seconds;
+      the default is 30.
+  mqtt_url:
+    name: Broker URL
+    description: >-
+      Leave empty to use Home Assistant's own MQTT broker. Otherwise mqtt://host:port or mqtts://host:port,
+      for a broker outside Home Assistant.
+  mqtt_user:
+    name: Broker user
+    description: Only with a broker URL above.
+  mqtt_password:
+    name: Broker password
+    description: Only with a broker URL above.
+  tls_cert:
+    name: Certificate file
+    description: >-
+      A certificate in Home Assistant's /ssl folder to present to the device, such as fullchain.pem. Leave
+      empty to use one heliobridge generates. Needs the key file too.
+  tls_key:
+    name: Key file
+    description: The private key for the certificate, in the /ssl folder, such as privkey.pem.
+  log_level:
+    name: Log level
+    description: >-
+      error, warn, info, debug or trace, or a filter per part, such as
+      info,heliobridge::server::session=debug.
+network:
+  7006/tcp: Where the device connects. Keep it at 7006.

@@ -10,6 +10,8 @@ authors = ["Simon Eisenmann"]
 readme = "README.md"
 keywords = ["growatt", "nexa", "mqtt", "home-assistant", "solar"]
 categories = ["network-programming", "embedded"]
+# The Home Assistant app lives in this repository but is not part of the crate.
+exclude = ["haos/", "repository.yaml"]
 
 [lib]
 name = "heliobridge"
