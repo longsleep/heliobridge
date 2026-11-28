@@ -561,6 +561,20 @@ wants one to persist writes it again inside that window. The device reports what
 A `{key}` is a field name or a register number. The config space is 146 registers, 0 to 145; the device
 volunteers 32 of them on connect and answers the rest only when asked.
 
+### Without curl
+
+`heliobridge control` is a client for the same API, for where there is no `curl` — inside the container
+image, for one. It reads the same `HELIOBRIDGE_CONTROL_SOCKET` and takes a method, a route and an optional
+JSON body:
+
+```sh
+$ heliobridge control GET /devices
+$ heliobridge control PUT /devices/$SERIAL/settings/slot1_output_power '{"value":100}'
+```
+
+It prints the answer as it arrives, so a streamed one shows line by line, and exits non-zero on an error
+status, with the status and the answer on standard error.
+
 ### Reading configuration in bulk
 
 `config/read` answers `application/jsonl` — one JSON object per register as the device answers for it, then
@@ -665,6 +679,12 @@ curl --unix-socket /var/lib/docker/volumes/heliobridge_state/_data/control.sock 
 ```
 
 Or from another container that mounts the same volume. There is no shell to `exec` into.
+
+The binary is its own client, though, so `docker exec` can run that instead:
+
+```sh
+docker exec heliobridge /heliobridge control GET /devices
+```
 
 ### Health
 

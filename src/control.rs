@@ -77,6 +77,8 @@
 //! Every request becomes a [`Command`], which can only be built from the holding register map with a value
 //! inside the register's domain. There is no path from this socket to a register the encoder would refuse.
 
+pub mod client;
+
 use core::convert::Infallible;
 use core::time::Duration;
 use std::collections::HashMap;
