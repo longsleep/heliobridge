@@ -3,6 +3,7 @@
 //! This lives in `src/bin/heliobridge/` rather than `src/main.rs` so that a second binary is a second
 //! directory, with no `Cargo.toml` change and no restructuring.
 
+use std::io::Write as _;
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -28,6 +29,11 @@ use tracing_subscriber::util::SubscriberInitExt as _;
 fn main() -> ExitCode {
     let config = Config::from_env();
 
+    // Before logging starts: logging writes to standard output, which is where this prints the answer.
+    if let Some(Command::Control { method, path, body }) = &config.command {
+        return control(&config, method, path, body.as_deref());
+    }
+
     init_tracing(&config);
 
     // A question with an exit code rather than a program that serves. Answered through tracing like
@@ -40,6 +46,48 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             tracing::error!("{message}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// One request to a running server's control API, answered on standard output.
+///
+/// Problems go to standard error as plain text rather than through tracing, so a pipe receives the answer
+/// and nothing else.
+fn control(config: &Config, method: &str, path: &str, body: Option<&str>) -> ExitCode {
+    let mut stderr = std::io::stderr();
+    let Some(socket) = config.control_socket.as_deref() else {
+        drop(writeln!(
+            stderr,
+            "heliobridge control: no control socket is configured; set HELIOBRIDGE_CONTROL_SOCKET or --control-socket"
+        ));
+        return ExitCode::FAILURE;
+    };
+    let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            drop(writeln!(
+                stderr,
+                "heliobridge control: could not start the async runtime: {error}"
+            ));
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let answer = runtime.block_on(control::client::request(
+        socket,
+        method,
+        path,
+        body,
+        &mut tokio::io::stdout(),
+        &mut tokio::io::stderr(),
+    ));
+    match answer {
+        Ok(status) if status.is_success() => ExitCode::SUCCESS,
+        Ok(_) => ExitCode::FAILURE,
+        Err(error) => {
+            drop(writeln!(stderr, "heliobridge control: {}", chain(&error)));
             ExitCode::FAILURE
         }
     }

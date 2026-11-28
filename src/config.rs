@@ -101,7 +101,7 @@ pub const DNS_PORT: u16 = 53;
 /// What to do instead of serving.
 ///
 /// Absent means serve, so the ordinary invocation is unchanged and every flag below still applies.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::Subcommand)]
+#[derive(Debug, Clone, PartialEq, Eq, clap::Subcommand)]
 pub enum Command {
     /// Ask a running heliobridge whether it is alive, and exit 0 if it is.
     ///
@@ -110,6 +110,21 @@ pub enum Command {
     /// to be absent for hours at a time, and a health signal that said otherwise would call a working
     /// deployment broken every night.
     Healthz,
+
+    /// Send one request to a running heliobridge's control API and print the answer.
+    ///
+    /// Talks to the socket in `--control-socket`, the same setting the server reads, so inside a container
+    /// this needs only the request: `heliobridge control GET /devices`. The answer is printed as it arrives, so a
+    /// streamed one appears line by line. An error status exits non-zero with the answer on standard error.
+    /// For an image with no shell and no `curl`, where `docker exec` can still run this binary.
+    Control {
+        /// `GET`, `PUT`, `POST` or `DELETE`.
+        method: String,
+        /// The route, such as `/devices` or `/devices/<serial>/settings`.
+        path: String,
+        /// A JSON body, for the routes that take one: `'{"value":100}'`.
+        body: Option<String>,
+    },
 }
 
 /// A local MQTT bridge for the Growatt Nexa 2000.
