@@ -128,6 +128,28 @@ regenerated when missing. Point `HELIOBRIDGE_STATE_DIR` somewhere durable to kee
 | `HELIOBRIDGE_FIRMWARE_MAX_BYTES` | `16777216` | Cap on a single firmware download |
 | `HELIOBRIDGE_RECORD_DIR` | off | Record raw frames for analysis |
 | `HELIOBRIDGE_LOG` | `info` | Tracing filter, per subsystem |
+| `SUPERVISOR_OPTIONS_URL` | off | Fetch options from the Home Assistant Supervisor (below) |
+| `SUPERVISOR_MQTT_SERVICE_URL` | off | Fetch the broker from the Home Assistant Supervisor (below) |
+
+### Configuration from the Home Assistant Supervisor
+
+A Home Assistant app cannot read its options file as an unprivileged user, so heliobridge can ask the
+Supervisor's API for them instead. Setting `SUPERVISOR_OPTIONS_URL` turns this on; the two URLs are named
+for the Supervisor because both requests carry its token, `SUPERVISOR_TOKEN`, when that is set.
+
+- `SUPERVISOR_OPTIONS_URL` (`http://supervisor/addons/self/options/config` in an app) answers the app's
+  options. Each is the setting of the same name without the prefix, in lower case — `allow_writes`,
+  `cloud_relay`, `relay_mode`, `cloud_resolver`, `allow_from`, `allow_devices`, `slots`, `offline_after`,
+  `mqtt_url`, `mqtt_user`, `tls_cert`, `tls_key` — plus `log_level` for `HELIOBRIDGE_LOG` and
+  `mqtt_password` for `HELIOBRIDGE_MQTT_PASS`. An option given wins over the flag and the variable; one
+  absent or `null` leaves the setting alone. An option this version does not know is logged and ignored.
+- `SUPERVISOR_MQTT_SERVICE_URL` (`http://supervisor/services/mqtt`) answers the broker, used unless the
+  options name an `mqtt_url` of their own. Its host, port, TLS flag and credentials replace every broker
+  setting.
+
+Both answer in the Supervisor's envelope, `{"result": "ok", "data": {…}}`, so anything serving the same
+JSON can stand in for the Supervisor. A request that fails, or a value of the wrong type, stops startup
+with a message naming the URL; the subcommands never ask.
 
 ### Who may connect
 

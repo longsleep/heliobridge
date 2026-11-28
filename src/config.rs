@@ -1,7 +1,11 @@
-//! Configuration, entirely from the environment.
+//! Configuration, from the environment and the command line — and, in a Home Assistant app, from the
+//! Supervisor's API.
 //!
 //! `clap` derive gives the environment variables, `--help`, validation and defaults from one
-//! definition. Every variable is prefixed `HELIOBRIDGE_`.
+//! definition. Every variable is prefixed `HELIOBRIDGE_` except the two that name where the Supervisor's
+//! answers come from, which belong with the Supervisor's own `SUPERVISOR_TOKEN`.
+
+mod supervisor;
 
 use core::time::Duration;
 use std::net::{IpAddr, SocketAddr};
@@ -17,6 +21,8 @@ use crate::homeassistant::topics::{self, Topics};
 use crate::record::{self, RecorderConfig};
 
 use crate::server::access::{Devices, Peers};
+
+pub use supervisor::{Applied, SupervisorError};
 
 /// Command-line and environment options for firmware the cloud advertises.
 ///
@@ -398,6 +404,24 @@ pub struct Config {
     /// Log format.
     #[arg(long, env = "HELIOBRIDGE_LOG_FORMAT", default_value = "text")]
     pub log_format: LogFormat,
+
+    /// Fetch the options from the Home Assistant Supervisor at this URL, and apply them. Off unless set.
+    ///
+    /// For a Home Assistant app, where it is `http://supervisor/addons/self/options/config`. Each option is
+    /// the setting of the same name — `allow_writes` is `--allow-writes`, `log_level` is `--log`,
+    /// `mqtt_password` is `--mqtt-pass` — and wins over the command line and the environment; an option the
+    /// answer leaves out leaves its setting alone. The request carries `SUPERVISOR_TOKEN` when that is set.
+    /// Any server answering the same JSON can stand in, and a failed request stops startup.
+    #[arg(long, env = "SUPERVISOR_OPTIONS_URL")]
+    pub supervisor_options_url: Option<String>,
+
+    /// Fetch the broker from the Home Assistant Supervisor at this URL. Off unless set.
+    ///
+    /// For a Home Assistant app, where it is `http://supervisor/services/mqtt`. Only asked when the options
+    /// fetched through `--supervisor-options-url` name no `mqtt_url` of their own; its host, port, TLS flag
+    /// and credentials then replace any broker settings.
+    #[arg(long, env = "SUPERVISOR_MQTT_SERVICE_URL")]
+    pub supervisor_mqtt_service_url: Option<String>,
 }
 
 /// Accept a path written as an empty string, leaving [`Config::ignoring_empty`] to treat it as absent.
@@ -443,6 +467,26 @@ impl Config {
         Self::parse().ignoring_empty()
     }
 
+    /// This configuration with the Supervisor's options and broker applied, when `--supervisor-options-url`
+    /// names where to fetch them; `None` when it does not, or when running a subcommand.
+    ///
+    /// The subcommands are left alone: `heliobridge control` run through `docker exec` inside an app shares the
+    /// app's environment, and needs nothing more than the control socket it already names.
+    ///
+    /// # Errors
+    ///
+    /// [`SupervisorError`], naming the request or the option at fault.
+    pub fn supervised(&self) -> Result<Option<(Self, Applied)>, SupervisorError> {
+        if self.command.is_some() {
+            return Ok(None);
+        }
+        let Some(options_url) = self.supervisor_options_url.as_deref() else {
+            return Ok(None);
+        };
+        let (config, applied) = supervisor::configure(self, options_url, self.supervisor_mqtt_service_url.as_deref())?;
+        Ok(Some((config.ignoring_empty(), applied)))
+    }
+
     /// Treat a setting cleared to an empty string as one that was never given.
     ///
     /// A variable that is always *set* and sometimes empty is how the container world configures things:
@@ -467,6 +511,8 @@ impl Config {
         self.mqtt_client_cert = given_path(self.mqtt_client_cert);
         self.mqtt_client_key = given_path(self.mqtt_client_key);
         self.mqtt_instance = given(self.mqtt_instance);
+        self.supervisor_options_url = given(self.supervisor_options_url);
+        self.supervisor_mqtt_service_url = given(self.supervisor_mqtt_service_url);
 
         self.state_dir = given_path(Some(self.state_dir)).unwrap_or_else(default_state_dir);
         self.mqtt_base = given_or(self.mqtt_base, DEFAULT_MQTT_BASE);

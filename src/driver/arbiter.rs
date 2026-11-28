@@ -306,7 +306,10 @@ impl Decision {
 ///
 /// Ordered from most to least. Every mode leaves the app displaying correctly; what differs is what the app
 /// may change.
-#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Default, clap::ValueEnum)]
+///
+/// Read from JSON under the same lowercase names, for the options a Home Assistant app is given.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Default, clap::ValueEnum, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Mode {
     /// The app works fully, as if this program were not here.
     ///
