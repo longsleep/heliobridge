@@ -299,3 +299,67 @@ jobs:
           subject-name: ${{ env.IMAGE }}
           subject-digest: ${{ steps.build.outputs.digest }}
           push-to-registry: true
+
+  # The Home Assistant app pulls the image tagged with its `version`, and offers an update the moment that
+  # changes. So the bump waits until the image exists, and it is proposed rather than made: merging the pull
+  # request is the app release, and a heliobridge release need not be one. Every release rewrites the same
+  # branch, so a pull request still open is updated to the newer version rather than joined by a second.
+  #
+  # Needs the repository setting "Allow GitHub Actions to create and approve pull requests". A pull request
+  # opened with this job's token starts no workflows of its own, which is fine for two text files.
+  haos:
+    name: Home Assistant app pull request
+    needs: [verify, release, image]
+    # Only the highest release: an older line's fix must not move the app backwards. `latest` is never true
+    # for a pre-release.
+    if: needs.verify.outputs.latest == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      # The default branch, not the tag: the pull request is against it. Credentials are kept, unlike the
+      # other jobs, because this one pushes.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+
+      - name: Propose the app release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.verify.outputs.version }}
+          BASE: ${{ github.event.repository.default_branch }}
+          BRANCH: haos-release
+        run: |
+          set -euo pipefail
+          sed -i -E "s/^version: .*/version: \"${VERSION}\"/" haos/config.yaml
+          grep -qx "version: \"${VERSION}\"" haos/config.yaml
+          if git diff --quiet; then
+            echo "::notice::the app is already at ${VERSION}"
+            exit 0
+          fi
+
+          # The newest entry goes first, under the file's heading and its blank line.
+          notes="https://github.com/${GITHUB_REPOSITORY}/releases/tag/v${VERSION}"
+          {
+            head -n 2 haos/CHANGELOG.md
+            printf '## %s\n\nWhat changed in heliobridge: %s\n\n' "$VERSION" "$notes"
+            tail -n +3 haos/CHANGELOG.md
+          } > "$RUNNER_TEMP/CHANGELOG.md"
+          mv "$RUNNER_TEMP/CHANGELOG.md" haos/CHANGELOG.md
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -C "$BRANCH"
+          # "Release <version>" subjects are left out of the next release's notes.
+          git commit -am "Release ${VERSION} as the Home Assistant app"
+          git push --force origin "$BRANCH"
+
+          title="Release ${VERSION} as the Home Assistant app"
+          body="Sets the app's version to ${VERSION}, whose image is published. Merging this offers the update to every installed app; closing it leaves them where they are. Release notes: ${notes}"
+          open=$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number // empty')
+          if [ -n "$open" ]; then
+            gh pr edit "$open" --title "$title" --body "$body"
+          else
+            gh pr create --base "$BASE" --head "$BRANCH" --title "$title" --body "$body"
+          fi
