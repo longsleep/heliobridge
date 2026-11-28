@@ -101,7 +101,8 @@ regenerated when missing. Point `HELIOBRIDGE_STATE_DIR` somewhere durable to kee
 | Variable | Default | What it does |
 |---|---|---|
 | `HELIOBRIDGE_LISTEN` | `0.0.0.0:7006` | Device-facing TLS listener |
-| `HELIOBRIDGE_TLS_CERT` / `_KEY` | generated | Certificate presented to the device |
+| `HELIOBRIDGE_TLS_CERT` / `_KEY` | generated | Certificate presented to the device. A relative path is found in `HELIOBRIDGE_CERT_DIR` |
+| `HELIOBRIDGE_CERT_DIR` | the state directory | Where a relative certificate and key are found |
 | `HELIOBRIDGE_STATE_DIR` | `$TMPDIR/heliobridge` | Generated certificate and cached state |
 | `HELIOBRIDGE_CONTROL_SOCKET` | off | Unix socket for the control API, mode 0600 |
 | `HELIOBRIDGE_ALLOW_FROM` | any | Addresses and networks the device may connect from |
