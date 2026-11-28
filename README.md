@@ -57,6 +57,9 @@ The device talks to it, and Home Assistant both shows it and drives it.
 - **Notices the firmware the vendor's cloud advertises**, logs the URL, and can keep the image. Nothing
   installs it; the campaign is refused either way.
 
+**Runs as a Home Assistant app** or as a container, from the same image — see
+[Running as a Home Assistant app](#running-as-a-home-assistant-app).
+
 **Retargeting the device's broker endpoint** by writing its config registers is deliberately
 unimplemented, though it would remove the need for the DNS override below. The protocol for it is
 understood; a wrong value there has no remote recovery.
@@ -618,6 +621,24 @@ stops the reading.
 
 `silent` lists registers that answered nothing; some are simply unpopulated. `role` is `identity` for
 fields that carry the serial, the Wi-Fi passphrase or the Bluetooth handshake key.
+
+## Running as a Home Assistant app
+
+The app runs on Home Assistant OS, on 64-bit systems (`aarch64`, `amd64`).
+
+1. Click the button to add this repository to your Home Assistant
+
+   [![Add the repository to your Home Assistant](https://my.home-assistant.io/badges/supervisor_add_addon_repository.svg)](https://my.home-assistant.io/redirect/supervisor_add_addon_repository/?repository_url=https%3A%2F%2Fgithub.com%2Flongsleep%2Fheliobridge)
+
+2. Reload the app store and search for `Heliobridge`
+3. Install it. It needs an MQTT broker app, such as Mosquitto, and takes the broker's address and a user
+   from Home Assistant
+4. Check the options; the defaults keep the vendor app working
+5. Start the app and check its log: the device appears once it connects on port 7006 —
+   [haos/DOCS.md](haos/DOCS.md) says how to send it there
+
+Pick the container or the binary for anything else, and for what the app cannot offer: recording raw
+frames, keeping advertised firmware, and a control API reachable from outside its container.
 
 ## Running in a container
 
