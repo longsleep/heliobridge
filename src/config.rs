@@ -134,12 +134,21 @@ pub struct Config {
     pub listen: SocketAddr,
 
     /// PEM certificate to present to the device. Generated on first run if unset.
+    ///
+    /// A relative path is found in `--cert-dir`.
     #[arg(long, env = "HELIOBRIDGE_TLS_CERT", value_parser = path_allowing_empty)]
     pub tls_cert: Option<PathBuf>,
 
-    /// PEM private key matching `--tls-cert`.
+    /// PEM private key matching `--tls-cert`. A relative path is found in `--cert-dir`.
     #[arg(long, env = "HELIOBRIDGE_TLS_KEY", value_parser = path_allowing_empty)]
     pub tls_key: Option<PathBuf>,
+
+    /// Directory a relative `--tls-cert` or `--tls-key` is found in. Defaults to the state directory.
+    ///
+    /// An absolute path is used as it is. A Home Assistant app sets this to `/ssl`, so the options name a
+    /// certificate the way every other app's do: `fullchain.pem`.
+    #[arg(long, env = "HELIOBRIDGE_CERT_DIR", value_parser = path_allowing_empty)]
+    pub cert_dir: Option<PathBuf>,
 
     /// Where to keep the generated certificate and cached state.
     ///
@@ -432,6 +441,7 @@ impl Config {
     fn ignoring_empty(mut self) -> Self {
         self.tls_cert = given_path(self.tls_cert);
         self.tls_key = given_path(self.tls_key);
+        self.cert_dir = given_path(self.cert_dir);
         self.record_dir = given_path(self.record_dir);
         self.firmware.dir = given_path(self.firmware.dir.take());
         self.control_socket = given_path(self.control_socket);
@@ -606,7 +616,7 @@ impl Config {
         }
     }
 
-    /// Whether both halves of a supplied certificate are present.
+    /// The supplied certificate and key, found in the certificate directory when relative.
     ///
     /// Supplying only one is a configuration mistake worth naming rather than silently falling back to
     /// a generated certificate, which would look like the supplied one being ignored.
@@ -614,9 +624,11 @@ impl Config {
     /// # Errors
     ///
     /// A message naming which half is missing, suitable for printing as-is.
-    pub const fn tls_pair(&self) -> Result<Option<(&PathBuf, &PathBuf)>, &'static str> {
+    pub fn tls_pair(&self) -> Result<Option<(PathBuf, PathBuf)>, &'static str> {
+        // `join` replaces the base with an absolute path, which is what "used as it is" means.
+        let dir = self.cert_dir.as_ref().unwrap_or(&self.state_dir);
         match (self.tls_cert.as_ref(), self.tls_key.as_ref()) {
-            (Some(cert), Some(key)) => Ok(Some((cert, key))),
+            (Some(cert), Some(key)) => Ok(Some((dir.join(cert), dir.join(key)))),
             (None, None) => Ok(None),
             (Some(_), None) => Err("HELIOBRIDGE_TLS_CERT is set but HELIOBRIDGE_TLS_KEY is not"),
             (None, Some(_)) => Err("HELIOBRIDGE_TLS_KEY is set but HELIOBRIDGE_TLS_CERT is not"),

@@ -110,14 +110,18 @@ impl<'a, D: Driver + Enrols> Bridge<'a, D> {
     /// The certificate is the driver's business too: a device dialing its manufacturer's host name and
     /// reaching this program has to be offered something that looks like what it expected.
     fn new(config: &'a Config, driver: Arc<D>) -> Result<Self, String> {
-        let pair = config.tls_pair().map_err(str::to_owned)?;
-        let (cert, key) = match pair {
-            Some((cert, key)) => (Some(cert.as_path()), Some(key.as_path())),
+        let (cert, key) = match config.tls_pair().map_err(str::to_owned)? {
+            Some((cert, key)) => (Some(cert), Some(key)),
             None => (None, None),
         };
 
-        let (server_tls, origin) = server::server_config(cert, key, &config.state_dir, driver.certificate_names())
-            .map_err(|error| format!("TLS setup failed: {}", chain(&error)))?;
+        let (server_tls, origin) = server::server_config(
+            cert.as_deref(),
+            key.as_deref(),
+            &config.state_dir,
+            driver.certificate_names(),
+        )
+        .map_err(|error| format!("TLS setup failed: {}", chain(&error)))?;
         tracing::info!(%origin, state_dir = %config.state_dir.display(), "certificate ready");
 
         let runtime = tokio::runtime::Builder::new_multi_thread()
