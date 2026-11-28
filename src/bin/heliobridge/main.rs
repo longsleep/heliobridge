@@ -8,7 +8,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use heliobridge::VERSION;
-use heliobridge::config::{Command, Config, LogFormat};
+use heliobridge::config::{Applied, Command, Config, LogFormat};
 use heliobridge::control::{self, Registry};
 use heliobridge::driver::Driver;
 use heliobridge::driver::Enrols;
@@ -34,7 +34,22 @@ fn main() -> ExitCode {
         return control(&config, method, path, body.as_deref());
     }
 
+    // Before logging too, since the options may set its level and format. A failure is reported under the
+    // configuration from the environment, which is all there is to go by.
+    let (config, applied) = match config.supervised() {
+        Ok(Some((supervised, applied))) => (supervised, Some(applied)),
+        Ok(None) => (config, None),
+        Err(error) => {
+            init_tracing(&config);
+            tracing::error!("{}", chain(&error));
+            return ExitCode::FAILURE;
+        }
+    };
+
     init_tracing(&config);
+    if let Some(applied) = applied {
+        report(&applied);
+    }
 
     // A question with an exit code rather than a program that serves. Answered through tracing like
     // everything else, so a failure reaches wherever the deployment already collects output.
@@ -48,6 +63,17 @@ fn main() -> ExitCode {
             tracing::error!("{message}");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// Say what the Supervisor configured. Option names only: their values include the broker password.
+fn report(applied: &Applied) {
+    tracing::info!("configured from the Supervisor's options");
+    for name in &applied.unknown {
+        tracing::warn!(option = %name, "not a setting this version knows; ignored");
+    }
+    if let Some(broker) = &applied.broker {
+        tracing::info!(%broker, "using the broker the Supervisor names");
     }
 }
 
