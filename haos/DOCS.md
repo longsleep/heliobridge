@@ -19,6 +19,12 @@ address leads here. Any one of these does it:
   Home or Pi-hole. Limit it to the device's address if your DNS server can.
 - **A destination NAT rule** on your router, sending the device's traffic to port 7006 to Home Assistant.
 
+**Nothing else may hold port 7006 on Home Assistant.** A setup made for GroBro often has the Mosquitto app's
+SSL listener moved to port 7006, under *Network* in its settings, and then the device keeps reaching
+Mosquitto instead of this app. Put Mosquitto's `8883/tcp` back on 8883, or clear it, restart Mosquitto, and
+make sure this app's `7006/tcp` is 7006. Home Assistant cannot give one port to two apps, so whichever started
+second will not have had it.
+
 ## Options
 
 | Option | Default | What it does |
