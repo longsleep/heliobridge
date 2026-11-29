@@ -24,7 +24,7 @@ configuration:
     name: Cloud name servers
     description: >-
       Name servers the relay looks the cloud up through, comma-separated. They keep a DNS override for the
-      device from sending the relay back to this bridge. Clear it to use the system's resolver.
+      device from sending the relay back to this bridge. Set it to system to use Home Assistant's own resolver.
   allow_from:
     name: Allowed device addresses
     description: >-

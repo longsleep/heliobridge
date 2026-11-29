@@ -42,6 +42,9 @@ second will not have had it.
 | Certificate file, key file | generated | A certificate of your own, below |
 | Log level | `info` | `debug` shows every frame |
 
+**In YAML mode, delete an option you do not want rather than leaving it empty.** `allow_from:` with nothing
+after it is refused when saving; without the line, heliobridge uses its own default.
+
 ### The relay
 
 With the relay on, heliobridge passes the device's traffic on to the Growatt cloud, so the vendor app keeps
@@ -59,8 +62,9 @@ Switch the relay off to leave the cloud out entirely.
 **Cloud name servers.** If a DNS override sends `mqtt.growatt.com` to Home Assistant, it sends the relay
 there too, and the relay would connect to itself. The default asks two public resolvers instead — DNS4EU and
 Quad9, both unfiltered — and only for the relay's own lookup of the cloud. The cloud's certificate is checked
-either way. Clear the option to use the system's resolver, for instance when the device is pointed at Home
-Assistant directly and there is no override.
+either way. Set the option to `system` to use Home Assistant's own resolver, for instance when the device is
+pointed at Home Assistant directly and there is no override. Clearing it does not work: an option with a
+default comes back with that default.
 
 **Allowed device addresses.** Heliobridge accepts the device's connection only from the addresses and
 networks listed here, such as `192.168.2.238` or `192.168.2.0/24`; any other connection is dropped. Leave it
