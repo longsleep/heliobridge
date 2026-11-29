@@ -104,6 +104,9 @@ pub const DEFAULT_LOG: &str = "info";
 /// The port a name server is asked on when an entry names none.
 pub const DNS_PORT: u16 = 53;
 
+/// The resolver setting's name for the system's resolver, where the setting cannot be left empty.
+pub const SYSTEM_RESOLVER: &str = "system";
+
 /// What to do instead of serving.
 ///
 /// Absent means serve, so the ordinary invocation is unchanged and every flag below still applies.
@@ -354,9 +357,10 @@ pub struct Config {
     ///
     /// For a network whose DNS override points the cloud's name at this program: the relay would otherwise
     /// resolve it to this program too. Comma-separated addresses, each with an optional port —
-    /// `9.9.9.9,1.1.1.1` or `[2620:fe::fe]:53` — asked in order, over UDP with TCP for a long answer. Empty
-    /// uses the system's resolver. An entry that cannot be read is a startup failure. Only the relay's
-    /// lookup is affected.
+    /// `9.9.9.9,1.1.1.1` or `[2620:fe::fe]:53` — asked in order, over UDP with TCP for a long answer. Empty,
+    /// or `system`, uses the system's resolver; `system` is for where a value cannot be left empty, such as a
+    /// Home Assistant app's option with a default. An entry that cannot be read is a startup failure. Only the
+    /// relay's lookup is affected.
     #[arg(long, env = "HELIOBRIDGE_CLOUD_RESOLVER", default_value = "")]
     pub cloud_resolver: String,
 
@@ -606,12 +610,16 @@ impl Config {
         Devices::parse(&self.allow_devices)
     }
 
-    /// The name servers the relay looks the cloud up through; empty for the system's resolver.
+    /// The name servers the relay looks the cloud up through; empty for the system's resolver, whether the
+    /// setting is empty or `system`.
     ///
     /// # Errors
     ///
     /// A message naming the entry that could not be read.
     pub fn cloud_resolvers(&self) -> Result<Vec<SocketAddr>, String> {
+        if self.cloud_resolver.trim().eq_ignore_ascii_case(SYSTEM_RESOLVER) {
+            return Ok(Vec::new());
+        }
         self.cloud_resolver
             .split(',')
             .map(str::trim)
@@ -726,8 +734,20 @@ mod tests {
             parse(&[]).cloud_resolvers().expect("empty").is_empty(),
             "unset is the system's resolver"
         );
+        // An app option with a default cannot be emptied, so the system's resolver needs a name too.
+        assert!(
+            parse(&["--cloud-resolver", " System "])
+                .cloud_resolvers()
+                .expect("system")
+                .is_empty()
+        );
         // A name would need a resolver to find the resolver, and a typo must not silently mean "system".
         assert!(parse(&["--cloud-resolver", "dns.quad9.net"]).cloud_resolvers().is_err());
+        assert!(
+            parse(&["--cloud-resolver", "system,9.9.9.9"])
+                .cloud_resolvers()
+                .is_err()
+        );
     }
 
     #[test]

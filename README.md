@@ -122,7 +122,7 @@ regenerated when missing. Point `HELIOBRIDGE_STATE_DIR` somewhere durable to kee
 | `HELIOBRIDGE_ALLOW_POWER_PLUS` | `true` | `false` does the same for `power_plus` alone |
 | `HELIOBRIDGE_OFFLINE_AFTER` | `30` | Seconds without telemetry before the device is reported absent |
 | `HELIOBRIDGE_CLOUD_RELAY` | off | Relay to the vendor cloud |
-| `HELIOBRIDGE_CLOUD_RESOLVER` | the system's | Name servers to look the cloud up through, e.g. `9.9.9.9,1.1.1.1` |
+| `HELIOBRIDGE_CLOUD_RESOLVER` | the system's | Name servers to look the cloud up through, e.g. `9.9.9.9,1.1.1.1`; `system` or empty for the system's resolver |
 | `HELIOBRIDGE_RELAY_MODE` | `controls` | How much authority the cloud keeps |
 | `HELIOBRIDGE_RELAY_ANSWERS` | `cloud-only` | Which answers to earlier commands reach the cloud |
 | `HELIOBRIDGE_RELAY_ACCESSORY_PAIRING` | `false` | Let the cloud write the accessory list, and nothing else in the config space |
