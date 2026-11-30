@@ -105,11 +105,28 @@ pub const SMART_SELF_USE: u16 = 2;
 /// The `work_mode` value that charges the battery before serving the load.
 pub const BATTERY_FIRST: u16 = 1;
 
+/// The value a slot's work mode takes in heliobridge's own `target_output` mode.
+///
+/// **Not a device value.** One past the device's own three, so the domain the encoder checks refuses it and
+/// it can never be written; on the device such a slot is in `smart_self_use`. It exists so that the mode can
+/// be offered beside the device's own and published as the slot's work mode.
+pub const TARGET_OUTPUT: u16 = 3;
+
+/// The labels a slot's work mode is offered with: the device's own, then heliobridge's at [`TARGET_OUTPUT`].
+pub const WORK_MODE_LABELS_WITH_TARGET: &[&str] = &["load_first", "battery_first", "smart_self_use", "target_output"];
+
 /// The work modes in which a slot's own output power is not used.
 ///
 /// The sub-MCU passes the slot's figure onward only in `load_first`; under the other two it passes zero,
-/// so the register keeps whatever was written to it and decides nothing.
-pub const OUTPUT_POWER_IGNORED_IN: &[u16] = &[BATTERY_FIRST, SMART_SELF_USE];
+/// so the register keeps whatever was written to it and decides nothing. `target_output` is smart self-use
+/// on the device, with heliobridge's own target in its place.
+pub const OUTPUT_POWER_IGNORED_IN: &[u16] = &[BATTERY_FIRST, SMART_SELF_USE, TARGET_OUTPUT];
+
+/// The holding register that allows the device to charge from the grid.
+pub const GRID_POWER_ALLOWED: &str = "grid_power_allowed";
+
+/// The telemetry reading naming the work mode in effect.
+pub const WORK_MODE: &str = "work_mode";
 
 /// Labels for `battery_charge_status`, input register 10.
 pub const BATTERY_STATUS_LABELS: &[&str] = &["idle", "charging", "discharging"];
@@ -791,6 +808,13 @@ impl HoldingRegister {
         let number = SLOT_REPEAT_BASE.checked_add(slot.checked_sub(1)?.checked_mul(SLOT_REPEAT_STRIDE)?)?;
         let name = *SLOT_REPEAT_NAMES.get(usize::from(slot.checked_sub(1)?))?;
         Some(Self::weekdays(number, name, Confidence::Observed))
+    }
+
+    /// The names of one schedule slot's settings — start, end, work mode, output power, enabled, repeat —
+    /// `slot` counted from 1.
+    pub fn slot_names(slot: u16) -> Option<([&'static str; 5], &'static str)> {
+        let index = usize::from(slot.checked_sub(1)?);
+        Some((*SLOT_FIELD_NAMES.get(index)?, *SLOT_REPEAT_NAMES.get(index)?))
     }
 }
 

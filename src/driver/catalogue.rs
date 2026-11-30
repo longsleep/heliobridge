@@ -310,6 +310,50 @@ fn tenths(watts: f64) -> f64 {
     (watts * 10.0).round() / 10.0 + 0.0
 }
 
+/// The settings of one schedule slot, by name.
+///
+/// Named rather than positional, because a consumer that works out which slot is in charge needs each one
+/// for what it is, and an order is the kind of thing a second driver would get subtly different.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SlotFields {
+    /// When the slot's window opens, as a time of day.
+    pub start: &'static str,
+    /// When it closes, inclusive.
+    pub end: &'static str,
+    /// Its work mode.
+    pub mode: &'static str,
+    /// The output power it delivers in the mode that uses one.
+    pub power: &'static str,
+    /// Whether it is enabled.
+    pub enabled: &'static str,
+    /// The days it runs on.
+    pub repeat: &'static str,
+}
+
+/// What it takes to hold a device at an output by supplying the meter reading it regulates from.
+///
+/// A device whose controller regulates its output from a meter can be steered to any output by reporting a
+/// reading that differs from balance by the difference wanted. Doing that keeps a target without writing the
+/// slot's own output power, which on the device this was built for is saved to an EEPROM on every change.
+/// The driver says which of its values make that possible; the server owns the rest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Targeting {
+    /// The slot work mode in which the device regulates from a supplied meter reading.
+    pub regulating: u16,
+    /// The value a slot's work mode takes when the server's own mode is chosen: one past the device's own,
+    /// so it is never a value the device accepts and can never reach it.
+    pub own: u16,
+    /// A slot's work-mode labels, the device's own followed by the server's at [`Self::own`].
+    pub labels: &'static [&'static str],
+    /// The reading naming the work mode in effect now.
+    pub mode_in_effect: &'static str,
+    /// The reading that is non-zero while the device acts on a supplied meter reading.
+    pub reading_live: &'static str,
+    /// The setting that lets the device charge from the grid. A negative reading may start that charging
+    /// while it is on, so the server refuses to steer the device then.
+    pub grid_charging: &'static str,
+}
+
 /// What a device holds, reports and can be configured with.
 pub trait Catalogue: Wire {
     /// One setting, in the driver's own type.
@@ -363,6 +407,16 @@ pub trait Catalogue: Wire {
     /// Nothing measured by default: the presented readings stand.
     fn power_flows(&self, _device_type: Option<&str>) -> PowerFlows {
         PowerFlows::default()
+    }
+
+    /// The names of one schedule slot's settings, or `None` if the device has no such slot.
+    fn slot_fields(&self, _slot: u16) -> Option<SlotFields> {
+        None
+    }
+
+    /// How this device can be held at an output through the meter reading, or `None` where it cannot.
+    fn targeting(&self) -> Option<Targeting> {
+        None
     }
 }
 

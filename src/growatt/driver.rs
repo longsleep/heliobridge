@@ -10,7 +10,7 @@
 //! would change.
 
 use crate::driver::arbiter::{Arbiter, Direction, Intent};
-use crate::driver::catalogue::{Catalogue, PowerFlows};
+use crate::driver::catalogue::{Catalogue, PowerFlows, SlotFields, Targeting};
 use core::time::Duration;
 
 use crate::driver::accessories::{Enrolled, Enrols};
@@ -94,6 +94,29 @@ impl Catalogue for Growatt {
 
     fn power_flows(&self, device_type: Option<&str>) -> PowerFlows {
         Product::reported(device_type).power_flows()
+    }
+
+    fn slot_fields(&self, slot: u16) -> Option<SlotFields> {
+        let ([start, end, mode, power, enabled], repeat) = HoldingRegister::slot_names(slot)?;
+        Some(SlotFields {
+            start,
+            end,
+            mode,
+            power,
+            enabled,
+            repeat,
+        })
+    }
+
+    fn targeting(&self) -> Option<Targeting> {
+        Some(Targeting {
+            regulating: registers::SMART_SELF_USE,
+            own: registers::TARGET_OUTPUT,
+            labels: registers::WORK_MODE_LABELS_WITH_TARGET,
+            mode_in_effect: registers::WORK_MODE,
+            reading_live: registers::METER_CONNECTED,
+            grid_charging: registers::GRID_POWER_ALLOWED,
+        })
     }
 
     fn config(&self, register: Register) -> Option<Self::ConfigField> {
