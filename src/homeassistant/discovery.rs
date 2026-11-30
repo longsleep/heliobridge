@@ -641,11 +641,11 @@ mod tests {
     }
 
     #[test]
-    fn a_work_mode_offers_the_labels_the_device_uses() {
+    fn a_work_mode_offers_the_devices_labels_and_heliobridges_own() {
         let config = payload(&entity("slot1_work_mode"));
         assert_eq!(
             config["options"],
-            serde_json::json!(["load_first", "battery_first", "smart_self_use"])
+            serde_json::json!(["load_first", "battery_first", "smart_self_use", "target_output"])
         );
         assert_eq!(config["command_template"], r#"{"slot1_work_mode": "{{ value }}"}"#);
     }

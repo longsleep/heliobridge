@@ -201,8 +201,31 @@ impl Topics {
 
     /// The device a command topic addresses, or `None` if it is not one.
     pub fn device_of_command(&self, topic: &str) -> Option<String> {
+        self.device_of(topic, "/set")
+    }
+
+    /// Where heliobridge keeps a device's slots in `target_output`, retained.
+    ///
+    /// The broker is the one place that survives a restart of the Home Assistant app, whose state directory
+    /// is in memory. Read back on connect, which is why there is a filter for it.
+    pub fn output_target(&self, device: &str) -> String {
+        format!("{}/{device}/output_target", self.base)
+    }
+
+    /// Every device's [`Self::output_target`].
+    pub fn output_target_filter(&self) -> String {
+        format!("{}/+/output_target", self.base)
+    }
+
+    /// The device an output-target topic is for, or `None` if it is not one.
+    pub fn device_of_output_target(&self, topic: &str) -> Option<String> {
+        self.device_of(topic, "/output_target")
+    }
+
+    /// The device a per-device topic ending in `suffix` names.
+    fn device_of(&self, topic: &str, suffix: &str) -> Option<String> {
         let rest = topic.strip_prefix(&self.base)?.strip_prefix('/')?;
-        let device = rest.strip_suffix("/set")?;
+        let device = rest.strip_suffix(suffix)?;
         (!device.is_empty() && !device.contains('/')).then(|| device.to_owned())
     }
 

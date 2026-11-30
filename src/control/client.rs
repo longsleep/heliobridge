@@ -140,6 +140,7 @@ mod tests {
     use super::{ClientError, request};
     use crate::control::{Registry, listen};
     use crate::growatt::driver::Growatt;
+    use crate::target::Targets;
 
     fn socket(name: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!("heliobridge-client-{name}-{}.sock", std::process::id()))
@@ -148,7 +149,7 @@ mod tests {
     #[tokio::test]
     async fn a_success_goes_to_standard_output_and_an_error_to_standard_error() {
         let path = socket("answers");
-        listen(&path, Registry::default(), Arc::new(Growatt)).expect("listen");
+        listen(&path, Registry::default(), Targets::new(None, 1), Arc::new(Growatt)).expect("listen");
         let (mut out, mut err) = (Vec::new(), Vec::new());
 
         let status = request(&path, "get", "/healthz", None, &mut out, &mut err)

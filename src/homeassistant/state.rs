@@ -132,6 +132,13 @@ impl StatePayload {
         Self(object)
     }
 
+    /// What the loop steering a slot in `target_output` is doing, for the sub-topic that carries it alone.
+    pub fn output_target_state(state: &str) -> Self {
+        let mut object = Map::new();
+        object.insert(crate::target::STATE.to_owned(), json!(state));
+        Self(object)
+    }
+
     /// The datalogger's configuration, from the identity report.
     ///
     /// Only the named registers an entity was declared for. The report carries 32 and most are static,

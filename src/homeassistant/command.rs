@@ -624,13 +624,14 @@ mod tests {
                 .writable_config()
                 .into_iter()
                 .any(|field| field.action().is_some() && !field.is_destructive() && field.name() == entity.key);
-            // And the three that are neither, each resolving on its own route: the supplied meter reading
-            // is a data channel with no read-back, and the radio pairing window is a holding register the
-            // device acts on and then clears.
+            // And the ones that are neither, each resolving on its own route: the supplied meter reading
+            // is a data channel with no read-back, the radio pairing window is a holding register the
+            // device acts on and then clears, and a slot's output target is heliobridge's own, which the
+            // publisher hands to the output targets before anything is parsed as a setting.
             let direct = matches!(
                 entity.key,
                 super::METER_READING | super::WITHDRAW_METER_READING | super::PAIR_LORA_ACCESSORY
-            );
+            ) || (1..=9).any(|slot| crate::target::target_name(slot) == Some(entity.key));
             assert!(
                 setting || action || direct,
                 "{} is writable but not commandable",
