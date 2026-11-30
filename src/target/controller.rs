@@ -29,9 +29,12 @@ use tokio::time::Instant;
 /// The default is what was measured on the device; see each field.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Tuning {
-    /// Inside this the output is on target and the reading is zero, which holds it. The device moved the full
-    /// ten watts for a reading of ten, so five is within reach.
-    pub deadband: f64,
+    /// The step the device's output moves in. Its controller sets the output in whole steps of 10 W, rounding
+    /// down: of 8 546 steady frames over 30 W across days of recordings, 8 530 sat within 0.3 W of a multiple
+    /// of ten and the rest were mid-ramp; a slot output power of 109 gave 100 W and 99 gave 90; a 5 W reading
+    /// moved the output 10 W. A target between two steps is unreachable, and chasing it moves the output
+    /// from one to the other forever, so the target is taken as the nearest step and readings as whole steps.
+    pub step: f64,
     /// How far the target has to move to count as a new one, supplied at once.
     pub retarget: f64,
     /// The share of a reading the output has to have moved by for its step to count as complete. The device
@@ -57,7 +60,7 @@ pub struct Tuning {
 impl Default for Tuning {
     fn default() -> Self {
         Self {
-            deadband: 5.0,
+            step: 10.0,
             retarget: 1.0,
             complete: 0.7,
             staged_from: 50.0,
@@ -69,25 +72,30 @@ impl Default for Tuning {
 }
 
 impl Tuning {
-    /// Whether `output` is on `target`.
-    pub fn on_target(&self, target: f64, output: f64) -> bool {
-        (target - output).abs() < self.deadband
+    /// The output the device can actually make that is nearest `target`: a whole number of steps, a half step
+    /// rounding up.
+    pub fn reachable(&self, target: f64) -> f64 {
+        (target / self.step).round() * self.step
     }
 
-    /// The reading that moves `output` towards `target`: the residual itself.
+    /// Whether `output` is on the step nearest `target`.
+    pub fn on_target(&self, target: f64, output: f64) -> bool {
+        (self.reachable(target) - output).abs() < self.step / 2.0
+    }
+
+    /// The reading that moves `output` to the step nearest `target`: the residual itself, in whole steps.
     ///
     /// Not scaled up. The device has applied three quarters of a large reading on one occasion and all of it on
     /// another, and a gain that makes up for the first overshoots on the second; the plain residual converges
-    /// from below either way.
+    /// from below either way. Whole steps, because the device moves in nothing finer: on the step the residual
+    /// is zero rather than a fraction of a watt of measurement noise.
     ///
     /// Never one that asks for less than nothing: the reading is held at `−output`, since in smart self-use a
     /// reading the device cannot answer by reducing its output may be answered by charging instead.
     pub fn reading(&self, target: f64, output: f64) -> i32 {
-        let residual = target - output;
-        if residual.abs() < self.deadband {
-            return 0;
-        }
-        whole_watts(residual.max(-output.max(0.0)))
+        let residual = self.reachable(target) - output;
+        let steps = (residual / self.step).round() * self.step;
+        whole_watts(steps.max(-output.max(0.0)))
     }
 }
 
@@ -433,7 +441,7 @@ mod tests {
         controller.engaged(start);
         assert_eq!(
             controller.step(sample("a", 8.5, 110.0), start + Duration::from_secs(5)),
-            Some(102)
+            Some(100)
         );
     }
 
@@ -487,6 +495,27 @@ mod tests {
             controller.step(sample("c", 300.0, 300.0), start + Duration::from_secs(61)),
             Some(0)
         );
+    }
+
+    #[test]
+    fn a_target_between_two_steps_aims_at_the_nearest_one() {
+        // Measured: a 235 W target with a 5 W band alternated the output between 230 and 240 every frame,
+        // supplying ∓5 W, since the device moves in 10 W steps.
+        let mut controller = Controller::default();
+        let start = Instant::now();
+        assert_eq!(controller.step(sample("a", 240.0, 235.0), start), Some(0));
+        assert_eq!(
+            controller.step(sample("b", 240.0, 235.0), start + Duration::from_secs(5)),
+            None
+        );
+        let tuning = Tuning::default();
+        assert_eq!(
+            tuning.reading(235.0, 229.9),
+            10,
+            "up to the nearest step, and no further"
+        );
+        assert_eq!(tuning.reading(234.0, 239.9), -10);
+        assert_eq!(tuning.reading(300.0, 299.9), 0, "noise is not a step");
     }
 
     #[test]
