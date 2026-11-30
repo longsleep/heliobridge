@@ -1506,11 +1506,17 @@ where
 
         self.record(RecordStream::Inject, &outgoing.payload);
 
-        tracing::info!(
-            command = %outgoing.description,
-            acknowledged = outgoing.acknowledged,
-            "sending a command to the device"
-        );
+        // A supplied meter reading is routine — a loop steering an output supplies one every few seconds —
+        // and whoever supplied it logs what it was. Every other command is worth a line here.
+        if matches!(command, Command::MeterReading { .. }) {
+            tracing::debug!(command = %outgoing.description, "sending a meter reading to the device");
+        } else {
+            tracing::info!(
+                command = %outgoing.description,
+                acknowledged = outgoing.acknowledged,
+                "sending a command to the device"
+            );
+        }
         tracing::trace!(
             target: TARGET_WIRE,
             direction = "tx",
