@@ -104,6 +104,7 @@ use crate::driver::accessories::{Enrolled, Enrols};
 use crate::driver::catalogue::{Catalogue, ConfigField, Setting as SettingInfo, Shape};
 use crate::driver::commands::Command;
 use crate::model::{Raw, Register};
+use crate::target::{self, Claim, TargetError, Targets};
 
 /// How many commands may queue per device before new ones are refused.
 ///
@@ -1071,7 +1072,12 @@ enum WriteValue {
 /// # Errors
 ///
 /// [`ControlError::Bind`] if the path cannot be bound.
-pub fn listen<D: Catalogue + Enrols>(path: &Path, registry: Registry, driver: Arc<D>) -> Result<(), ControlError> {
+pub fn listen<D: Catalogue + Enrols>(
+    path: &Path,
+    registry: Registry,
+    targets: Targets,
+    driver: Arc<D>,
+) -> Result<(), ControlError> {
     // A leftover socket from a previous run would make binding fail. Removing it is safe: a socket file is
     // not data, and a live one would have gone when its owner exited.
     if path.exists() {
@@ -1087,7 +1093,7 @@ pub fn listen<D: Catalogue + Enrols>(path: &Path, registry: Registry, driver: Ar
         .route("/healthz", get(Api::health))
         .route(
             "/devices/{device}/meter-reading",
-            put(Api::put_meter_reading).delete(Api::delete_meter_reading),
+            put(Api::put_meter_reading::<D>).delete(Api::delete_meter_reading::<D>),
         )
         .route(
             "/devices/{device}/accessories/lora/pair",
@@ -1107,14 +1113,14 @@ pub fn listen<D: Catalogue + Enrols>(path: &Path, registry: Registry, driver: Ar
             get(Api::discovered_one::<D>).delete(Api::forget_discovered::<D>),
         )
         .route("/devices", get(Api::devices::<D>))
-        .route("/devices/{device}", get(Api::device))
+        .route("/devices/{device}", get(Api::device::<D>))
         .route("/devices/{device}/identity", get(Api::identity))
         .route("/devices/{device}/telemetry", get(Api::telemetry))
         .route("/devices/{device}/telemetry/{key}", get(Api::reading))
-        .route("/devices/{device}/settings", get(Api::settings))
+        .route("/devices/{device}/settings", get(Api::settings::<D>))
         .route(
             "/devices/{device}/settings/{key}",
-            get(Api::setting).put(Api::write::<D>),
+            get(Api::setting::<D>).put(Api::write::<D>),
         )
         .route("/devices/{device}/settings/{key}/read", post(Api::refresh))
         .route("/devices/{device}/actions", get(Api::actions::<D>))
@@ -1127,6 +1133,7 @@ pub fn listen<D: Catalogue + Enrols>(path: &Path, registry: Registry, driver: Ar
         .route("/devices/{device}/config/{key}/read", post(Api::read_config::<D>))
         .with_state(ApiState {
             registry,
+            targets,
             driver,
             searches: Searches::default(),
         });
@@ -1223,6 +1230,8 @@ impl DeviceAction {
 struct ApiState<D> {
     /// The connected sessions.
     registry: Registry,
+    /// Which slots are in heliobridge's own `target_output`, shared with the loop that steers them.
+    targets: Targets,
     /// The one driver this program serves.
     driver: Arc<D>,
     /// Accessory searches in progress. See [`Searches`] for why this is the one thing kept here.
@@ -1234,6 +1243,7 @@ impl<D> Clone for ApiState<D> {
     fn clone(&self) -> Self {
         Self {
             registry: self.registry.clone(),
+            targets: self.targets.clone(),
             driver: Arc::clone(&self.driver),
             searches: self.searches.clone(),
         }
@@ -1333,8 +1343,6 @@ impl<D: Send + Sync + 'static> FromRequestParts<ApiState<D>> for Entry {
 struct Setting {
     /// The register the key resolved to.
     register: Register,
-    /// The key as the caller wrote it, so a message can echo their own words back.
-    key: String,
 }
 
 impl<D: Catalogue> FromRequestParts<ApiState<D>> for Setting {
@@ -1344,7 +1352,7 @@ impl<D: Catalogue> FromRequestParts<ApiState<D>> for Setting {
         let key = path_param(parts, "key").await?;
         let register = resolve(state.driver.as_ref(), &key)
             .ok_or_else(|| Rejection::new(StatusCode::NOT_FOUND, format!("unknown setting {key:?}")))?;
-        Ok(Self { register, key })
+        Ok(Self { register })
     }
 }
 
@@ -1452,7 +1460,7 @@ impl Api {
     ///
     /// Assembled rather than stored — the identity report and the last telemetry frame are published for
     /// their own routes anyway, and duplicating a summary of them would give it its own way of being stale.
-    async fn device(session: Session) -> Response {
+    async fn device<D: Catalogue>(State(state): State<ApiState<D>>, session: Session) -> Response {
         let identity = session.handle.identity.borrow().clone();
         let field = |name: &str| {
             identity
@@ -1460,6 +1468,7 @@ impl Api {
                 .and_then(|report| report.entries.iter().find(|entry| entry.name.as_deref() == Some(name)))
                 .map(|entry| entry.value.clone())
         };
+        let output_target = state.targets.view(&session.device);
         axum::Json(serde_json::json!({
             "device": session.device,
             "model": field("model_id"),
@@ -1473,23 +1482,40 @@ impl Api {
                 .borrow()
                 .as_ref()
                 .and_then(|view| view.timestamp.clone()),
+            "output_target": output_target,
         }))
         .into_response()
     }
 
+    /// The settings as published: a slot in `target_output` shows that mode, and each such slot's target is
+    /// listed with register 0, since it is heliobridge's rather than the device's.
+    fn settings_view<D: Catalogue>(state: &ApiState<D>, device: &str, handle: &SessionHandle) -> Vec<SettingView> {
+        let mut views = state
+            .targets
+            .overlay(state.driver.as_ref(), device, &handle.settings.borrow());
+        views.extend(state.targets.target_views(device));
+        views
+    }
+
     /// Every setting a device's session knows, from its cache. No device traffic.
-    async fn settings(Session { handle, .. }: Session) -> Response {
-        axum::Json(serde_json::json!({ "settings": handle.settings.borrow().clone() })).into_response()
+    async fn settings<D: Catalogue>(State(state): State<ApiState<D>>, Session { handle, device }: Session) -> Response {
+        axum::Json(serde_json::json!({ "settings": Self::settings_view(&state, &device, &handle) })).into_response()
     }
 
     /// One setting from the cache.
-    async fn setting(Session { handle, .. }: Session, setting: Setting) -> Response {
-        let found = handle
-            .settings
-            .borrow()
-            .iter()
-            .find(|view| view.register == setting.register.number())
-            .cloned();
+    async fn setting<D: Catalogue>(
+        State(state): State<ApiState<D>>,
+        Session { handle, device }: Session,
+        Key(key): Key,
+    ) -> Response {
+        let views = Self::settings_view(&state, &device, &handle);
+        if let Some(view) = views.iter().find(|view| view.name == key) {
+            return axum::Json(view.clone()).into_response();
+        }
+        let Some(register) = resolve(state.driver.as_ref(), &key) else {
+            return problem(StatusCode::NOT_FOUND, &format!("unknown setting {key:?}"));
+        };
+        let found = views.into_iter().find(|view| view.register == register.number());
 
         match found {
             Some(view) => axum::Json(view).into_response(),
@@ -1497,31 +1523,64 @@ impl Api {
             // slot beyond `--slots`, which nothing reads. Both are "not available", which is what this says.
             None => problem(
                 StatusCode::SERVICE_UNAVAILABLE,
-                &format!(
-                    "no value for {} yet; the startup read-back may still be in progress",
-                    setting.key
-                ),
+                &format!("no value for {key} yet; the startup read-back may still be in progress"),
             ),
         }
     }
 
     /// Write a setting and report what the device ended up holding.
-    async fn write<D: Catalogue>(
+    async fn write<D: Catalogue + Enrols>(
         State(state): State<ApiState<D>>,
-        Session { handle, .. }: Session,
-        setting: Setting,
+        Session { handle, device }: Session,
+        Key(key): Key,
         body: Result<axum::Json<WriteBody>, axum::extract::rejection::JsonRejection>,
     ) -> Response {
         let Ok(axum::Json(body)) = body else {
             return problem(StatusCode::BAD_REQUEST, r#"expected a body like {"value":100}"#);
         };
 
+        let given = match &body.value {
+            WriteValue::Raw(raw) => serde_json::Value::from(*raw),
+            WriteValue::Text(text) => serde_json::Value::from(text.as_str()),
+        };
+        let release = match state.targets.claim(state.driver.as_ref(), &device, &key, &given) {
+            Claim::Pass => None,
+            Claim::Release(slot) => Some(slot),
+            Claim::Engage(slot) => {
+                return match state
+                    .targets
+                    .engage(state.driver.as_ref(), &handle, &device, slot)
+                    .await
+                {
+                    Ok(outcome) => answer(Ok(outcome)),
+                    Err(TargetError::Refused { reason }) => problem(StatusCode::CONFLICT, &reason),
+                    Err(TargetError::Request { source }) => answer(Err(source)),
+                };
+            }
+            Claim::Already(_) => {
+                return axum::Json(serde_json::json!({ "name": key, "value": target::MODE, "confirmed": true }))
+                    .into_response();
+            }
+            Claim::Target(slot, watts) => {
+                state.targets.set_target(&device, slot, watts);
+                return axum::Json(serde_json::json!({
+                    "name": key,
+                    "requested": watts,
+                    "stored": watts,
+                    "value": watts.to_string(),
+                    "confirmed": true,
+                }))
+                .into_response();
+            }
+            Claim::Refuse(reason) => return problem(StatusCode::CONFLICT, &reason),
+        };
+
+        let Some(register) = resolve(state.driver.as_ref(), &key) else {
+            return problem(StatusCode::NOT_FOUND, &format!("unknown setting {key:?}"));
+        };
         // A register addressed by number has no catalogue entry and so no shape; a raw value is the only
         // thing that could be meant for it anyway.
-        let shape = state
-            .driver
-            .setting(setting.register)
-            .map(|entry| SettingInfo::shape(&entry));
+        let shape = state.driver.setting(register).map(|entry| SettingInfo::shape(&entry));
         let value = match body.value {
             WriteValue::Raw(raw) => raw,
             WriteValue::Text(text) => {
@@ -1532,25 +1591,23 @@ impl Api {
                     );
                     return problem(
                         StatusCode::BAD_REQUEST,
-                        &format!("{:?} is not a value for {}: expected {accepts}", text, setting.key),
+                        &format!("{text:?} is not a value for {key}: expected {accepts}"),
                     );
                 };
                 raw
             }
         };
 
+        // Out of the mode before the new one is written, so the loop stops supplying readings first.
+        if let Some(slot) = release {
+            state.targets.release(&handle, &device, slot).await;
+        }
+
         // `set` rather than `write`, so `default_output_power` goes out as the `321..322` range the vendor
         // uses rather than as a single-register write nobody has seen this device accept. Built here so a
         // refusal reads as a bad request rather than a device problem: the allowlist and the register's
         // domain are the encoder's decision, and both are the caller's mistake.
-        dispatch(
-            &handle,
-            Action::Apply(Command::Set {
-                register: setting.register,
-                value,
-            }),
-        )
-        .await
+        dispatch(&handle, Action::Apply(Command::Set { register, value })).await
     }
 
     /// Force a read of one register.
@@ -1866,11 +1923,16 @@ impl Api {
     /// No read-back, because the device offers none for these registers: the honest report is that the
     /// write was sent. What the device made of it appears in telemetry as `meter_active_power`, and
     /// `meter_connected` says whether it currently holds a reading at all.
-    async fn put_meter_reading(
-        Session { handle, .. }: Session,
+    async fn put_meter_reading<D: Send + Sync + 'static>(
+        State(state): State<ApiState<D>>,
+        Session { handle, device }: Session,
         body: Result<axum::Json<serde_json::Value>, axum::extract::rejection::JsonRejection>,
     ) -> Response {
         const EXPECTED: &str = r#"expected a body like {"watts":250}"#;
+
+        if let Some(why) = state.targets.meter_in_use(&device) {
+            return problem(StatusCode::CONFLICT, &why);
+        }
 
         let Ok(axum::Json(body)) = body else {
             return problem(StatusCode::BAD_REQUEST, EXPECTED);
@@ -1920,7 +1982,13 @@ impl Api {
     /// A verb rather than a flag on the value, because `0 W` is a *valid* reading — the grid is balanced,
     /// and the device acts on it by holding its output. Conflating the two would make "my meter has gone"
     /// unsayable.
-    async fn delete_meter_reading(Session { handle, .. }: Session) -> Response {
+    async fn delete_meter_reading<D: Send + Sync + 'static>(
+        State(state): State<ApiState<D>>,
+        Session { handle, device }: Session,
+    ) -> Response {
+        if let Some(why) = state.targets.meter_in_use(&device) {
+            return problem(StatusCode::CONFLICT, &why);
+        }
         tracing::info!("withdrawing the supplied meter reading");
         dispatch(&handle, Action::Send(Command::MeterReading { watts: 0, valid: false })).await
     }
@@ -2562,7 +2630,12 @@ const fn carried_out(acted: bool) -> StatusCode {
 
 /// Hand an action to a session and render its outcome as HTTP.
 async fn dispatch(handle: &SessionHandle, action: Action) -> Response {
-    match handle.carry_out(action).await {
+    answer(handle.carry_out(action).await)
+}
+
+/// Render what a session answered as HTTP.
+fn answer(result: Result<Outcome, RequestError>) -> Response {
+    match result {
         Ok(outcome) => {
             let code = if outcome.confirmed {
                 StatusCode::OK

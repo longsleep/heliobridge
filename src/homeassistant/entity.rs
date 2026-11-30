@@ -14,10 +14,11 @@ use core::fmt;
 use std::collections::HashSet;
 
 use crate::driver::catalogue::{
-    Catalogue as Registers, Measurement, PowerFlows, Setting as SettingInfo, Shape as Control,
+    Catalogue as Registers, Measurement, PowerFlows, Setting as SettingInfo, Shape as Control, Targeting,
 };
 use crate::homeassistant::command::Permitted;
 use crate::model::{Scaling, Unit};
+use crate::target::{self, State as TargetState};
 
 /// The Home Assistant component an entity is published as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,6 +150,13 @@ pub enum Gate {
         setting: &'static str,
         /// The values under which this entity is inert.
         values: &'static [u16],
+    },
+    /// Available only while another *setting* holds `value`.
+    SettingIs {
+        /// The setting that decides.
+        setting: &'static str,
+        /// The value under which this entity means something.
+        value: u16,
     },
     /// Available only while a *telemetry* reading is non-zero.
     ReadingIsSet {
@@ -614,6 +622,49 @@ impl Entity {
         }
     }
 
+    /// A slot's target output, for a slot in heliobridge's own `target_output` mode.
+    ///
+    /// Not a register: heliobridge holds it and steers the device to it through the meter reading, so it can
+    /// change as often as anyone likes without wearing the device's EEPROM. Available only while its slot is
+    /// in that mode, which is also the only time a write to it is accepted.
+    pub fn output_target(key: &'static str, mode: &'static str, targeting: Targeting, bounds: Bounds) -> Self {
+        Self {
+            key,
+            name: label(key),
+            component: Component::Number,
+            device_class: Some("power"),
+            unit: Some("W"),
+            category: Some(Category::Config),
+            precision: None,
+            shape: Shape::Numeric(bounds),
+            source: Some(Source::Settings),
+            presence: Presence::Device,
+            enabled: true,
+            gate: Some(Gate::SettingIs {
+                setting: mode,
+                value: targeting.own,
+            }),
+        }
+    }
+
+    /// What the loop steering a slot in `target_output` is doing.
+    pub fn output_target_state() -> Self {
+        Self {
+            key: target::STATE,
+            name: "Output target state".to_owned(),
+            component: Component::Sensor,
+            device_class: Some("enum"),
+            unit: None,
+            category: Some(Category::Diagnostic),
+            precision: None,
+            shape: Shape::Labelled(TargetState::LABELS),
+            source: Some(Source::Status),
+            presence: Presence::Device,
+            enabled: true,
+            gate: None,
+        }
+    }
+
     /// Open a pairing window on the device's LoRa radio, so it adopts an accessory that asks to be adopted.
     ///
     /// A button, and it could not be anything else: the command carries no accessory type and no serial,
@@ -916,6 +967,7 @@ impl Entity {
         matches!(self.shape, Shape::TimeOfDay | Shape::Weekdays)
             || self.key == LAST_UPDATE
             || self.key == FIRMWARE_VERSION
+            || self.key == target::STATE
     }
 
     /// Whether this entity accepts commands.
@@ -981,12 +1033,23 @@ impl Catalogue {
     pub fn entities<D: Registers>(self, driver: &D) -> Vec<Entity> {
         let measurements = driver.measurements();
         let reported: HashSet<&'static str> = measurements.iter().map(Measurement::name).collect();
+        let targeting = driver.targeting();
+        let modes: HashSet<&'static str> = (1..=self.slots)
+            .filter_map(|slot| driver.slot_fields(slot))
+            .map(|fields| fields.mode)
+            .collect();
 
         let settings: Vec<Entity> = driver
             .settings(self.slots)
             .into_iter()
             .map(|register| {
                 let mut entity = Entity::for_setting(&register);
+                // heliobridge's own work mode is offered beside the device's, on every exposed slot. Read-only
+                // too: the control API can choose it where Home Assistant may not, and the state then has to
+                // be one the entity knows.
+                if let Some(targeting) = targeting.filter(|_| modes.contains(register.name())) {
+                    entity.shape = Shape::Choice(targeting.labels);
+                }
                 // The charge limits are the two fields that exist in both address spaces: a writable
                 // holding register, and an input register carried in every telemetry frame. One entity,
                 // then — a duplicate key is an entity Home Assistant drops without saying so — and it
@@ -1029,6 +1092,7 @@ impl Catalogue {
             .chain(reported)
             .chain(self.measures_loss().then(Entity::conversion_loss))
             .chain(settings)
+            .chain(self.output_targets(driver))
             .chain([Entity::connected(), Entity::last_update(), Entity::bridge_version()])
             .chain([Entity::wifi_signal(), Entity::data_interval(), Entity::serial_number()])
             .chain([Entity::firmware_version()])
@@ -1047,6 +1111,34 @@ impl Catalogue {
             .chain(self.permitted.writes.then(Entity::withdraw_meter_reading))
             .chain(self.permitted.writes.then(Entity::pair_lora_accessory))
             .collect()
+    }
+
+    /// Each exposed slot's target output, and what the loop steering them is doing, where the device can be
+    /// steered that way and this bridge may write.
+    ///
+    /// Write-only on the Home Assistant side for the same reason as the meter controls: with writes refused,
+    /// nothing can choose the mode from here, so there is nothing for these to show.
+    fn output_targets<D: Registers>(self, driver: &D) -> Vec<Entity> {
+        let Some(targeting) = driver.targeting().filter(|_| self.permitted.writes) else {
+            return Vec::new();
+        };
+        let targets = (1..=self.slots).filter_map(|slot| {
+            let fields = driver.slot_fields(slot)?;
+            let bounds = match driver.setting_named(fields.power)?.shape() {
+                Control::Number { min, max } => Bounds {
+                    min: i32::from(min),
+                    max: i32::from(max),
+                },
+                _ => return None,
+            };
+            Some(Entity::output_target(
+                target::target_name(slot)?,
+                fields.mode,
+                targeting,
+                bounds,
+            ))
+        });
+        targets.chain([Entity::output_target_state()]).collect()
     }
 
     /// The presented readings a measured flow displaces, each under its reported name.

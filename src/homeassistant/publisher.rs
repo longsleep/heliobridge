@@ -25,16 +25,22 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use crate::control::{Action as ControlAction, Connected, Registry, SessionHandle, SessionId, TelemetryView};
+use crate::control::{
+    Action as ControlAction, Connected, Registry, SessionHandle, SessionId, SettingView, TelemetryView,
+};
+use crate::driver::accessories::Enrols;
 use crate::driver::catalogue::Catalogue as Registers;
 use crate::driver::describes::Describes;
 use crate::homeassistant::broker::{Broker, BrokerConfig, BrokerError, Event, Publication, Publications};
 use crate::homeassistant::command::{Change, Delivery, Permitted};
 use crate::homeassistant::discovery::{DeviceBlock, Discovery};
-use crate::homeassistant::entity::{Catalogue, Component, Entity, FIRMWARE_VERSION, Gate, LAST_UPDATE, Source};
+use crate::homeassistant::entity::{
+    Catalogue, Component, Entity, FIRMWARE_VERSION, Gate, LAST_UPDATE, METER_READING, Source, WITHDRAW_METER_READING,
+};
 use crate::homeassistant::rest::RestWatch;
 use crate::homeassistant::state::{Fields, StatePayload};
 use crate::homeassistant::topics::{OFFLINE, ONLINE, Topics};
+use crate::target::{self, Book, Claim, Targets};
 
 /// How long without a telemetry frame before the device is reported absent.
 ///
@@ -103,6 +109,8 @@ pub struct Publisher<D> {
     broker: Broker,
     topics: Arc<Topics>,
     registry: Registry,
+    /// Which slots are in heliobridge's own `target_output`, shared with the loop that steers them.
+    targets: Targets,
     options: PublisherOptions,
     devices: watch::Receiver<Connected>,
     /// Bumped on every broker connection, so every link republishes what the broker retains.
@@ -127,7 +135,7 @@ struct Linked {
     task: JoinHandle<()>,
 }
 
-impl<D: Registers + Describes> Publisher<D> {
+impl<D: Registers + Describes + Enrols> Publisher<D> {
     /// Connect to the broker and start publishing.
     ///
     /// # Errors
@@ -138,11 +146,14 @@ impl<D: Registers + Describes> Publisher<D> {
         mut config: BrokerConfig,
         topics: Topics,
         registry: Registry,
+        targets: Targets,
         options: PublisherOptions,
         driver: Arc<D>,
     ) -> Result<Self, BrokerError> {
         config.will = Some(topics.will());
-        config.subscriptions = vec![topics.command_filter()];
+        // The output-target records too: retained, they are how the slots in `target_output` survive a
+        // restart where the state directory does not.
+        config.subscriptions = vec![topics.command_filter(), topics.output_target_filter()];
 
         let devices = registry.watch();
         let (farewell, ended) = mpsc::channel(FAREWELL_DEPTH);
@@ -151,6 +162,7 @@ impl<D: Registers + Describes> Publisher<D> {
             broker: Broker::connect(config)?,
             topics: Arc::new(topics),
             registry,
+            targets,
             options,
             devices,
             generation: watch::Sender::new(Generation::default()),
@@ -203,6 +215,8 @@ impl<D: Registers + Describes> Publisher<D> {
             Event::Message { topic, payload } => {
                 if let Some(device) = self.topics.device_of_command(&topic) {
                     self.handle_command(&device, &payload);
+                } else if let Some(device) = self.topics.device_of_output_target(&topic) {
+                    self.targets.restore(&device, &payload);
                 } else {
                     tracing::debug!(%topic, "ignoring a message on an unexpected topic");
                 }
@@ -268,6 +282,9 @@ impl<D: Registers + Describes> Publisher<D> {
                     fields: Fields::default(),
                     gates: HashMap::new(),
                     rest: RestWatch::default(),
+                    book: self.targets.subscribe(),
+                    targets: self.targets.clone(),
+                    target: None,
                 }
                 .run(),
             );
@@ -320,6 +337,20 @@ impl<D: Registers + Describes> Publisher<D> {
             return;
         };
 
+        let releases = match self.screen(device, payload) {
+            Screened::Settings(releases) => releases,
+            Screened::Targets(claims) => {
+                let (targets, driver, device) = (self.targets.clone(), Arc::clone(&self.driver), device.to_owned());
+                tokio::spawn(async move {
+                    for claim in claims {
+                        carry_out_claim(&targets, driver.as_ref(), &session, &device, claim).await;
+                    }
+                });
+                return;
+            }
+            Screened::Refused => return,
+        };
+
         let changes = match Change::from_payload(payload, self.options.permitted, self.driver.as_ref()) {
             Ok(changes) => changes,
             Err(error) => {
@@ -328,17 +359,107 @@ impl<D: Registers + Describes> Publisher<D> {
             }
         };
 
-        let device = device.to_owned();
+        let (targets, device) = (self.targets.clone(), device.to_owned());
         tokio::spawn(async move {
+            // Out of the mode before the new one is written, so the loop stops supplying readings first.
+            for slot in releases {
+                targets.release(&session, &device, slot).await;
+            }
             for change in changes {
                 apply(&session, &device, change).await;
             }
         });
     }
 
+    /// What a command means for the slots in `target_output`, before it is parsed as settings.
+    ///
+    /// A command choosing the mode or setting a target is carried out here and nowhere else, so it must come
+    /// alone: half of a payload applied as settings and half as targets would be neither all nor nothing. A
+    /// write that would fight the mode — the slot's own output power, a meter reading — is refused.
+    fn screen(&self, device: &str, payload: &[u8]) -> Screened {
+        // Anything that is not an object, or may not be written at all, is refused by the settings parser
+        // with the message it always gives.
+        let Ok(serde_json::Value::Object(object)) = serde_json::from_slice(payload) else {
+            return Screened::Settings(Vec::new());
+        };
+        if !self.options.permitted.writes {
+            return Screened::Settings(Vec::new());
+        }
+
+        let mut releases = Vec::new();
+        let mut claims = Vec::new();
+        for (key, value) in &object {
+            if (key == METER_READING || key == WITHDRAW_METER_READING)
+                && let Some(why) = self.targets.meter_in_use(device)
+            {
+                tracing::warn!(%device, %key, %why, "refusing a command");
+                return Screened::Refused;
+            }
+            match self.targets.claim(self.driver.as_ref(), device, key, value) {
+                Claim::Pass => {}
+                Claim::Release(slot) => releases.push(slot),
+                Claim::Refuse(why) => {
+                    tracing::warn!(%device, %key, %why, "refusing a command");
+                    return Screened::Refused;
+                }
+                claim => claims.push(claim),
+            }
+        }
+
+        if claims.is_empty() {
+            return Screened::Settings(releases);
+        }
+        if claims.len() != object.len() {
+            tracing::warn!(
+                %device,
+                "refusing a command: choosing {} or setting a target goes in a command of its own",
+                target::MODE
+            );
+            return Screened::Refused;
+        }
+        Screened::Targets(claims)
+    }
+
     /// Queue a publication.
     fn publish(&mut self, publication: Publication) {
         self.broker.try_publish(publication);
+    }
+}
+
+/// What a command turned out to be.
+#[derive(Debug)]
+enum Screened {
+    /// Settings, to be parsed and written as usual, after taking these slots out of `target_output`.
+    Settings(Vec<u16>),
+    /// Choices of `target_output` and targets, and nothing else.
+    Targets(Vec<Claim>),
+    /// Refused, and logged.
+    Refused,
+}
+
+/// Carry out one claim on `target_output` and log what came of it.
+async fn carry_out_claim<D: Registers + Enrols>(
+    targets: &Targets,
+    driver: &D,
+    session: &SessionHandle,
+    device: &str,
+    claim: Claim,
+) {
+    match claim {
+        Claim::Engage(slot) => match targets.engage(driver, session, device, slot).await {
+            Ok(outcome) if outcome.confirmed => {}
+            Ok(outcome) => tracing::warn!(
+                %device,
+                slot,
+                stored = ?outcome.value,
+                "the device did not store the work mode {} needs",
+                target::MODE
+            ),
+            Err(error) => tracing::warn!(%device, slot, %error, "could not choose {}", target::MODE),
+        },
+        Claim::Already(slot) => tracing::debug!(%device, slot, "the slot is in {} already", target::MODE),
+        Claim::Target(slot, watts) => targets.set_target(device, slot, watts),
+        Claim::Pass | Claim::Release(_) | Claim::Refuse(_) => {}
     }
 }
 
@@ -376,6 +497,12 @@ struct Link<D> {
     gates: HashMap<&'static str, &'static [u8]>,
     /// How long the pack has been idle, and the last cell voltage measured while it was.
     rest: RestWatch,
+    /// Every device's output targets, as they change.
+    book: watch::Receiver<Book>,
+    /// The same record, for the views it renders.
+    targets: Targets,
+    /// This device's part of it as last published, so a change publishes only what moved.
+    target: Option<target::Device>,
 }
 
 /// What the discovery messages on the broker describe.
@@ -398,10 +525,28 @@ struct Announcement {
 struct Indexed {
     /// Settings published on a topic of their own. The entity key and the setting name are the same string.
     unshared: HashSet<&'static str>,
-    /// Entities gated on a setting: the deciding name, then each entity and the values that make it inert.
-    gated_by_setting: HashMap<&'static str, Vec<(&'static str, &'static [u16])>>,
+    /// Entities gated on a setting: the deciding name, then each entity and when it is available.
+    gated_by_setting: HashMap<&'static str, Vec<(&'static str, Opens)>>,
     /// Entities gated on a reading: the deciding name, then each entity.
     gated_by_reading: HashMap<&'static str, Vec<&'static str>>,
+}
+
+/// When an entity gated on a setting is available.
+#[derive(Debug, Clone, Copy)]
+enum Opens {
+    /// Unless the setting holds one of these.
+    Unless(&'static [u16]),
+    /// Only while it holds this.
+    When(u16),
+}
+
+impl Opens {
+    fn at(self, raw: u16) -> bool {
+        match self {
+            Self::Unless(inert) => !inert.contains(&raw),
+            Self::When(value) => raw == value,
+        }
+    }
 }
 
 impl Indexed {
@@ -412,12 +557,16 @@ impl Indexed {
             if entity.source == Some(Source::Settings) && entity.published_alone() {
                 indexed.unshared.insert(entity.key);
             }
-            match entity.gate {
-                Some(Gate::SettingIsNot { setting, values }) => indexed
+            let mut by_setting = |setting, opens| {
+                indexed
                     .gated_by_setting
                     .entry(setting)
                     .or_default()
-                    .push((entity.key, values)),
+                    .push((entity.key, opens));
+            };
+            match entity.gate {
+                Some(Gate::SettingIsNot { setting, values }) => by_setting(setting, Opens::Unless(values)),
+                Some(Gate::SettingIs { setting, value }) => by_setting(setting, Opens::When(value)),
                 Some(Gate::ReadingIsSet { reading }) => {
                     indexed.gated_by_reading.entry(reading).or_default().push(entity.key);
                 }
@@ -441,6 +590,14 @@ impl<D: Registers + Describes> Link<D> {
         // Marked seen without being published: a frame that was already in the channel arrived at an
         // unknown time, and treating it as fresh would be inventing a timestamp.
         self.session.telemetry.borrow_and_update();
+        // What the record already holds, so the first gates published reflect it.
+        self.target = Some(
+            self.book
+                .borrow_and_update()
+                .device(&self.device)
+                .cloned()
+                .unwrap_or_default(),
+        );
 
         // The connection that is already up counts. A link is started when a device connects, which is
         // usually *after* the broker connection it publishes over, and `changed()` reports only what
@@ -474,6 +631,13 @@ impl<D: Registers + Describes> Link<D> {
                         break;
                     }
                     self.settings_changed();
+                }
+
+                changed = self.book.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                    self.targets_changed();
                 }
 
                 changed = self.session.identity.changed() => {
@@ -518,6 +682,8 @@ impl<D: Registers + Describes> Link<D> {
         self.announce();
         self.publish_presence();
         self.settings_changed();
+        self.publish_target_state();
+        self.publish_target_record();
         // Only if it is still current. A frame from before the outage is not state.
         let current = self.fresh().then(|| self.session.telemetry.borrow().clone()).flatten();
         if let Some(view) = current {
@@ -533,6 +699,67 @@ impl<D: Registers + Describes> Link<D> {
         self.publish_settings();
         self.publish_unshared_settings();
         self.publish_gates();
+    }
+
+    /// The output targets changed: a slot entered or left `target_output`, a target moved, or the loop's
+    /// state did.
+    fn targets_changed(&mut self) {
+        let now = self
+            .book
+            .borrow_and_update()
+            .device(&self.device)
+            .cloned()
+            .unwrap_or_default();
+        let before = self.target.replace(now.clone());
+        if before.as_ref().is_none_or(|before| before.slots != now.slots) {
+            self.settings_changed();
+            self.publish_target_record();
+        }
+        if before.is_none_or(|before| before.state != now.state) {
+            self.publish_target_state();
+        }
+    }
+
+    /// The settings as published: the device's, with heliobridge's own mode and targets in.
+    fn settings_view(&self) -> Vec<SettingView> {
+        let mut views = self
+            .targets
+            .overlay(self.driver.as_ref(), &self.device, &self.session.settings.borrow());
+        views.extend(self.targets.target_views(&self.device));
+        views
+    }
+
+    /// Publish what the loop steering this device's output target is doing.
+    fn publish_target_state(&mut self) {
+        if !self.fields.contains(target::STATE) {
+            return;
+        }
+        let state = self
+            .book
+            .borrow()
+            .device(&self.device)
+            .map(|known| known.state)
+            .unwrap_or_default();
+        let topic = self.topics.field(Source::Status, &self.device, target::STATE);
+        self.publish(StatePayload::output_target_state(state.as_str()).retained(topic));
+    }
+
+    /// Keep this device's slots in `target_output` on the broker, where a restart finds them.
+    ///
+    /// Only once this process has changed them. Until then the broker's copy is the one being restored, and
+    /// publishing over it from a record that has not caught up yet would erase it.
+    fn publish_target_record(&mut self) {
+        if !self.targets.decided(&self.device) {
+            return;
+        }
+        let slots = self.targets.slots(&self.device);
+        // Empty rather than an empty object, so a device that leaves the mode leaves nothing retained.
+        let payload = if slots.slots.is_empty() {
+            Vec::new()
+        } else {
+            serde_json::to_vec(&slots).unwrap_or_default()
+        };
+        self.publish(Publication::retained(self.topics.output_target(&self.device), payload));
     }
 
     /// A telemetry frame arrived.
@@ -843,7 +1070,7 @@ impl<D: Registers + Describes> Link<D> {
     /// Retained, unlike telemetry: a setting is not replaced on a cycle, so a subscriber that arrives
     /// between two changes would otherwise see nothing until someone changed something.
     fn publish_settings(&mut self) {
-        let payload = StatePayload::settings(&self.session.settings.borrow(), &self.fields);
+        let payload = StatePayload::settings(&self.settings_view(), &self.fields);
         if payload.is_empty() {
             return;
         }
@@ -926,13 +1153,30 @@ impl<D: Registers + Describes> Link<D> {
 
         // Iterating straight off each borrow rather than binding it, so neither guard outlives its loop.
         // One pass over the values that arrived, asking the index what each decides — where asking every
-        // gate to find its own value would scan all of them per gate, on a path that runs each frame.
+        // gate to find its own value would scan all of them per gate, on a path that runs each frame. A slot
+        // in heliobridge's own mode reads as that mode, which is what gates its target and its output power.
+        let shown = |setting: &SettingView| {
+            self.target
+                .as_ref()
+                .filter(|known| !known.slots.slots.is_empty())
+                .and_then(|known| {
+                    let targeting = self.driver.targeting()?;
+                    let engaged = known.slots.slots.keys().any(|slot| {
+                        self.driver
+                            .slot_fields(*slot)
+                            .is_some_and(|fields| fields.mode == setting.name)
+                    });
+                    (engaged && setting.raw == targeting.regulating).then_some(targeting.own)
+                })
+                .unwrap_or(setting.raw)
+        };
         for setting in self.session.settings.borrow().iter() {
             let Some(dependents) = indexed.gated_by_setting.get(setting.name) else {
                 continue;
             };
-            for (key, inert) in dependents {
-                say(key, !inert.contains(&setting.raw));
+            let raw = shown(setting);
+            for (key, opens) in dependents {
+                say(key, opens.at(raw));
             }
         }
 
@@ -1061,6 +1305,7 @@ mod tests {
     };
     use crate::growatt::driver::Growatt;
     use crate::homeassistant::rest::RestWatch;
+    use crate::target::Targets;
     use std::collections::HashMap;
 
     use crate::growatt::v7::registers::{BATTERY_FIRST, SMART_SELF_USE, WORK_MODE_LABELS};
@@ -1152,6 +1397,7 @@ mod tests {
         let (requests, requests_rx) = mpsc::channel(4);
         let (farewell, farewells) = mpsc::channel(FAREWELL_DEPTH);
         let generation = watch::Sender::new(generation);
+        let targets = Targets::new(None, options.slots);
 
         let link = Link {
             driver: Arc::new(Growatt),
@@ -1182,6 +1428,9 @@ mod tests {
             fields: Fields::default(),
             gates: HashMap::new(),
             rest: RestWatch::default(),
+            book: targets.subscribe(),
+            targets,
+            target: None,
         };
 
         let wire = Wire {
@@ -1254,6 +1503,7 @@ mod tests {
                 ..Topics::default()
             }),
             registry: registry.clone(),
+            targets: Targets::new(None, 1),
             options: PublisherOptions::default(),
             devices,
             generation: watch::Sender::new(Generation::default()),

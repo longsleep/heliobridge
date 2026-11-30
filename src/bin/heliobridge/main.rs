@@ -21,6 +21,7 @@ use heliobridge::mqtt::{ClientTls, Trust};
 use heliobridge::record::Recorder;
 use heliobridge::server;
 use heliobridge::server::firmware::FirmwareStore;
+use heliobridge::target::{self, Targets};
 use rustls::ServerConfig;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::layer::SubscriberExt as _;
@@ -176,6 +177,9 @@ struct Bridge<'a, D: Driver + Enrols> {
     cloud: Option<Target>,
     recorder: Option<Recorder>,
     registry: Option<Registry>,
+    /// Which slots are in `target_output`, shared by every surface that can choose it and the loop that
+    /// steers them.
+    targets: Targets,
 }
 
 impl<'a, D: Driver + Enrols> Bridge<'a, D> {
@@ -216,6 +220,7 @@ impl<'a, D: Driver + Enrols> Bridge<'a, D> {
             cloud: None,
             recorder: None,
             registry: None,
+            targets: Targets::new(Some(config.state_dir.join(target::RECORD_FILE)), config.slots),
         })
     }
 
@@ -284,7 +289,7 @@ impl<'a, D: Driver + Enrols> Bridge<'a, D> {
         let registry = self.registry.take().unwrap_or_default();
         // Started inside the runtime for the same reason as the recorder: it spawns tasks.
         self.runtime
-            .block_on(async { control::listen(path, registry.clone(), Arc::clone(&self.driver)) })
+            .block_on(async { control::listen(path, registry.clone(), self.targets.clone(), Arc::clone(&self.driver)) })
             .map_err(|error| format!("control API failed to start: {}", chain(&error)))?;
         tracing::info!(
             socket = %path.display(),
@@ -347,7 +352,16 @@ impl<'a, D: Driver + Enrols> Bridge<'a, D> {
         let registry = self.registry.take().unwrap_or_default();
         let publisher = self
             .runtime
-            .block_on(async { Publisher::start(broker, topics, registry.clone(), options, Arc::clone(&self.driver)) })
+            .block_on(async {
+                Publisher::start(
+                    broker,
+                    topics,
+                    registry.clone(),
+                    self.targets.clone(),
+                    options,
+                    Arc::clone(&self.driver),
+                )
+            })
             .map_err(|error| format!("broker: {}", chain(&error)))?;
         self.runtime.spawn(publisher.run());
 
@@ -414,7 +428,7 @@ impl<'a, D: Driver + Enrols> Bridge<'a, D> {
             recorder: self.recorder,
             firmware,
             slots: self.config.slots,
-            registry: self.registry,
+            registry: self.registry.clone(),
             devices: self.config.devices(),
         };
         if !peers.is_open() || !options.devices.is_open() {
@@ -435,6 +449,12 @@ impl<'a, D: Driver + Enrols> Bridge<'a, D> {
             );
         } else {
             tracing::info!("not pushing server time: relaying in full mode, so the cloud is the clock authority");
+        }
+
+        // The loop that supplies the readings, wherever something can choose the mode for it to serve.
+        if let Some(registry) = self.registry {
+            self.runtime
+                .spawn(target::follow(self.targets, registry, Arc::clone(&self.driver)));
         }
 
         let listen = self.config.listen;
