@@ -1063,6 +1063,8 @@ struct WriteBody {
 enum WriteValue {
     /// The raw register value.
     Raw(u16),
+    /// A negative number, which no register takes: only an output target, below zero to draw from the grid.
+    Signed(i32),
     /// The value as a read would render it.
     Text(String),
 }
@@ -1541,6 +1543,7 @@ impl Api {
 
         let given = match &body.value {
             WriteValue::Raw(raw) => serde_json::Value::from(*raw),
+            WriteValue::Signed(signed) => serde_json::Value::from(*signed),
             WriteValue::Text(text) => serde_json::Value::from(text.as_str()),
         };
         let release = match state.targets.claim(state.driver.as_ref(), &device, &key, &given) {
@@ -1583,6 +1586,12 @@ impl Api {
         let shape = state.driver.setting(register).map(|entry| SettingInfo::shape(&entry));
         let value = match body.value {
             WriteValue::Raw(raw) => raw,
+            WriteValue::Signed(signed) => {
+                return problem(
+                    StatusCode::BAD_REQUEST,
+                    &format!("{signed} is not a value for {key}: no register takes a negative number"),
+                );
+            }
             WriteValue::Text(text) => {
                 let Some(raw) = shape.and_then(|shape| shape.parse(&text)) else {
                     let accepts = shape.map_or_else(

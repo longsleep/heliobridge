@@ -125,6 +125,17 @@ pub const OUTPUT_POWER_IGNORED_IN: &[u16] = &[BATTERY_FIRST, SMART_SELF_USE, TAR
 /// The holding register that allows the device to charge from the grid.
 pub const GRID_POWER_ALLOWED: &str = "grid_power_allowed";
 
+/// The holding register the vendor's app calls *AC couple*: charging from surplus the meter shows.
+///
+/// Inert on the device — nothing in the sub-MCU acts on it, and charging on a negative reading starts and
+/// stops with [`GRID_POWER_ALLOWED`] alone — so heliobridge reads it as the owner's consent to charge from a
+/// meter reading, which is the vendor's meaning for it.
+pub const AC_COUPLE_ENABLED: &str = "ac_couple_enabled";
+
+/// The most the device draws from the grid on a meter reading, watts. The MPPT's accumulator stops at
+/// −700 W, and the inverter's charging loop at the same figure.
+pub const GRID_DRAW_CEILING: u16 = 700;
+
 /// The telemetry reading naming the work mode in effect.
 pub const WORK_MODE: &str = "work_mode";
 
