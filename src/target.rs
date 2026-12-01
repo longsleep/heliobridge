@@ -20,6 +20,15 @@
 //! - **The follower**, one task per device session, supplies the readings. [`controller`] decides what to
 //!   supply, [`schedule`] which slot is in charge.
 //!
+//! # Drawing from the grid
+//!
+//! A negative target asks the device to charge from the grid, which it does on a reading below its output
+//! while grid charging is allowed — the device's only gate. Because that same setting also lets
+//! `battery_first` charge, it is not taken as consent on its own: the owner turns on AC coupling as well,
+//! which the device ignores and the vendor uses for exactly this, charging from what the meter shows. Without
+//! both, a negative target is held at zero. A positive target is followed either way: the controller never
+//! supplies a reading that asks for less than nothing, so it cannot start a draw.
+//!
 //! # The device's mode wins
 //!
 //! A slot recorded here whose work mode on the device is no longer smart self-use — changed in the vendor's
@@ -90,13 +99,16 @@ pub enum State {
     Tracking,
     /// On target.
     Holding,
+    /// Steering, and the target cannot be reached: it asks for a draw from the grid that is not permitted,
+    /// which is held at zero.
+    Limited,
     /// Something rules steering out, and nothing is supplied until it changes.
     Refused,
 }
 
 impl State {
     /// Every state, as published.
-    pub const LABELS: &'static [&'static str] = &["off", "waiting", "tracking", "holding", "refused"];
+    pub const LABELS: &'static [&'static str] = &["off", "waiting", "tracking", "holding", "limited", "refused"];
 
     /// How it is published.
     pub const fn as_str(self) -> &'static str {
@@ -105,6 +117,7 @@ impl State {
             Self::Waiting => "waiting",
             Self::Tracking => "tracking",
             Self::Holding => "holding",
+            Self::Limited => "limited",
             Self::Refused => "refused",
         }
     }
@@ -119,8 +132,8 @@ impl fmt::Display for State {
 /// One slot in `target_output`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Slot {
-    /// The output wanted, watts.
-    pub target: u16,
+    /// The output wanted, watts: positive to deliver, negative to draw from the grid.
+    pub target: i32,
 }
 
 /// A device's slots in `target_output`, by slot number. Also the retained message's payload.
@@ -172,7 +185,7 @@ pub enum Claim {
     /// The slot is in `target_output` already.
     Already(u16),
     /// Set the slot's target, watts.
-    Target(u16, u16),
+    Target(u16, i32),
     /// Refused, with a reason a person reads.
     Refuse(String),
 }
@@ -353,10 +366,10 @@ impl Targets {
                         fields.mode
                     ));
                 }
-                let (min, max) = bounds(driver, fields.power);
+                let (min, max) = bounds(driver, targeting, fields.power);
                 let watts = value
-                    .as_u64()
-                    .and_then(|watts| u16::try_from(watts).ok())
+                    .as_i64()
+                    .and_then(|watts| i32::try_from(watts).ok())
                     .filter(|watts| (min..=max).contains(watts));
                 return match watts {
                     Some(watts) => Claim::Target(slot, watts),
@@ -395,7 +408,7 @@ impl Targets {
             .ok_or_else(|| refused(format!("this device has no {}", fields.mode)))?;
 
         let power = raw(&session.settings.borrow(), fields.power);
-        if let Some((_, reason)) = refusal(driver, targeting, session) {
+        if let Err((_, reason)) = admission(driver, targeting, session) {
             return Err(refused(reason));
         }
 
@@ -403,7 +416,7 @@ impl Targets {
             .slots(device)
             .slots
             .get(&slot)
-            .map_or_else(|| power.unwrap_or(0), |known| known.target);
+            .map_or_else(|| power.map_or(0, i32::from), |known| known.target);
 
         // The device refuses smart self-use without a reading, so one goes first. Zero holds the output where
         // it is until the loop supplies the residual.
@@ -453,7 +466,7 @@ impl Targets {
     }
 
     /// Set a slot's target.
-    pub fn set_target(&self, device: &str, slot: u16, watts: u16) {
+    pub fn set_target(&self, device: &str, slot: u16, watts: i32) {
         self.change(device, |slots| {
             if let Some(known) = slots.get_mut(&slot) {
                 known.target = watts;
@@ -486,7 +499,8 @@ impl Targets {
         out
     }
 
-    /// Each slot's target, as a setting would be published. Not registers, so their register is 0.
+    /// Each slot's target, as a setting would be published. Not registers, so their register is 0, and the
+    /// raw value is the target as a signed 16-bit register would hold it.
     pub fn target_views(&self, device: &str) -> Vec<SettingView> {
         self.slots(device)
             .slots
@@ -495,7 +509,7 @@ impl Targets {
                 Some(SettingView {
                     register: 0,
                     name: target_name(*slot)?,
-                    raw: known.target,
+                    raw: i16::try_from(known.target).map_or(0, |watts| u16::from_ne_bytes(watts.to_ne_bytes())),
                     value: known.target.to_string(),
                     unit: "W",
                 })
@@ -598,55 +612,48 @@ fn raw(settings: &[SettingView], name: &str) -> Option<u16> {
     settings.iter().find(|view| view.name == name).map(|view| view.raw)
 }
 
-/// What rules steering out, and whether it is a refusal or only something not known yet.
+/// Whether steering may go ahead and, when it may, whether a negative target may draw from the grid; or
+/// what rules it out, as a refusal or as something not known yet.
 ///
-/// - **Grid charging.** In smart self-use a reading the device cannot answer by reducing its output may be
-///   answered by charging from the grid.
+/// - **Grid charging and AC coupling** decide whether a negative target may draw, and rule nothing out: see
+///   [`draw_permitted`].
 /// - **A meter enrolled with the device**, on either list, whether or not it is reporting now. Its readings
 ///   arrive in the same registers, the device cannot tell the two apart, and an enrolled meter that is offline
 ///   today resumes writing them the moment it is back. Both lists ride in the identity report, so this is
 ///   known within seconds of a connect.
-fn refusal<D: Catalogue + Enrols>(
+fn admission<D: Catalogue + Enrols>(
     driver: &D,
     targeting: Targeting,
     session: &SessionHandle,
-) -> Option<(State, String)> {
-    let grid = raw(&session.settings.borrow(), targeting.grid_charging);
-    match grid {
-        None => {
-            return Some((
-                State::Waiting,
-                format!("{} has not been read back yet", targeting.grid_charging),
-            ));
-        }
-        Some(0) => {}
-        Some(_) => {
-            return Some((
-                State::Refused,
-                format!(
-                    "grid charging is allowed ({}), and a reading below the output could start it",
-                    targeting.grid_charging
-                ),
-            ));
-        }
-    }
+) -> Result<bool, (State, String)> {
+    let may_draw = draw_permitted(targeting, &session.settings.borrow())?;
 
     let Some(enrolled) = enrolled(driver, session.identity.borrow().as_ref()) else {
-        return Some((
+        return Err((
             State::Waiting,
             "the device has not reported its accessories yet".to_owned(),
         ));
     };
-    (!enrolled.is_empty()).then(|| {
-        (
+    if !enrolled.is_empty() {
+        return Err((
             State::Refused,
             format!(
                 "a meter is enrolled with the device ({}), and two sources of one reading would fight; \
                  remove it to use {MODE}",
                 enrolled.join(", ")
             ),
-        )
-    })
+        ));
+    }
+    Ok(may_draw)
+}
+
+/// Whether a negative target may draw from the grid: only with grid charging and AC coupling both on.
+/// Otherwise it is held at zero, and a positive target is followed whatever the two say.
+fn draw_permitted(targeting: Targeting, settings: &[SettingView]) -> Result<bool, (State, String)> {
+    let unread = |name: &str| (State::Waiting, format!("{name} has not been read back yet"));
+    let grid = raw(settings, targeting.grid_charging).ok_or_else(|| unread(targeting.grid_charging))?;
+    let consent = raw(settings, targeting.charge_consent).ok_or_else(|| unread(targeting.charge_consent))?;
+    Ok(grid != 0 && consent != 0)
 }
 
 /// Every accessory enrolled with the device, on either list, or `None` before its identity report.
@@ -671,12 +678,19 @@ fn enrolled<D: Catalogue + Enrols>(driver: &D, report: Option<&IdentityView>) ->
     )
 }
 
-/// A numeric setting's bounds, or the widest a target can take.
-fn bounds<D: Catalogue>(driver: &D, name: &str) -> (u16, u16) {
-    match driver.setting_named(name).map(|setting| setting.shape()) {
-        Some(Shape::Number { min, max }) => (min, max),
-        _ => (0, u16::MAX),
-    }
+/// The targets a slot takes: down to the device's grid draw ceiling as a draw, and up to the most its own
+/// output power may be set to.
+fn bounds<D: Catalogue>(driver: &D, targeting: Targeting, power: &str) -> (i32, i32) {
+    let most = match driver.setting_named(power).map(|setting| setting.shape()) {
+        Some(Shape::Number { max, .. }) => max,
+        _ => u16::MAX,
+    };
+    target_bounds(targeting, most)
+}
+
+/// The targets a slot takes, given the most its own output power may be set to.
+pub fn target_bounds(targeting: Targeting, most: u16) -> (i32, i32) {
+    (0_i32.saturating_sub(i32::from(targeting.draw_ceiling)), i32::from(most))
 }
 
 /// Follow every device that connects, one follower per device session, replaced when the device reconnects.
@@ -749,9 +763,24 @@ struct Follower<D> {
 struct Steer {
     /// The slot in charge.
     slot: u16,
-    target: f64,
+    /// Its target as set, watts.
+    wanted: i32,
+    /// Whether a negative target may draw from the grid.
+    may_draw: bool,
     output: f64,
     live: bool,
+}
+
+impl Steer {
+    /// The target steered to: as set, except that a draw from the grid nobody permitted is held at zero.
+    fn aim(&self) -> f64 {
+        if self.withheld() { 0.0 } else { f64::from(self.wanted) }
+    }
+
+    /// Whether the target asks for a draw that is not permitted.
+    const fn withheld(&self) -> bool {
+        self.wanted < 0 && !self.may_draw
+    }
 }
 
 /// Why nothing is steered this frame.
@@ -855,7 +884,7 @@ impl<D: Catalogue + Enrols> Follower<D> {
         if let Some((at, mut steer)) = self.last.clone()
             && let Some(known) = record.slots.get(&steer.slot)
         {
-            steer.target = f64::from(known.target);
+            steer.wanted = known.target;
             self.steer(&at, steer).await;
         }
     }
@@ -881,7 +910,7 @@ impl<D: Catalogue + Enrols> Follower<D> {
                     self.controller.reset();
                 }
                 // A refusal stops the steering; withdrawing the reading stops the device acting on the last one,
-                // which it would otherwise hold for two minutes.
+                // which it would otherwise hold for two minutes alongside the enrolled meter's.
                 let refused_now = idle.state == State::Refused
                     && self.state.as_ref().is_none_or(|(state, _)| *state != State::Refused);
                 self.report(idle.state, Some(idle.why));
@@ -901,19 +930,29 @@ impl<D: Catalogue + Enrols> Follower<D> {
 
     /// Ask the controller, report, and supply what it says.
     async fn steer(&mut self, at: &str, steer: Steer) {
+        let target = steer.aim();
         let sample = Sample {
             at,
             output: steer.output,
             live: steer.live,
-            target: steer.target,
+            target,
         };
         let reading = self.controller.step(sample, Instant::now());
-        let state = if self.controller.tuning().on_target(steer.target, steer.output) {
-            State::Holding
+        let (state, why) = if steer.withheld() {
+            (
+                State::Limited,
+                Some(
+                    "a negative target is held at 0 W: drawing from the grid needs both grid charging and AC \
+                     coupling turned on"
+                        .to_owned(),
+                ),
+            )
+        } else if self.controller.tuning().on_target(target, steer.output) {
+            (State::Holding, None)
         } else {
-            State::Tracking
+            (State::Tracking, None)
         };
-        self.report(state, None);
+        self.report(state, why);
         if let Some(watts) = reading {
             self.supply(watts, steer).await;
         }
@@ -921,13 +960,11 @@ impl<D: Catalogue + Enrols> Follower<D> {
 
     /// What this frame says about steering.
     fn situation(&self, view: &TelemetryView, record: &Slots, targeting: Targeting) -> Result<Steer, Idle> {
-        if let Some((state, why)) = refusal(self.driver.as_ref(), targeting, &self.session) {
-            return Err(Idle {
-                state,
-                why,
-                reset: true,
-            });
-        }
+        let may_draw = admission(self.driver.as_ref(), targeting, &self.session).map_err(|(state, why)| Idle {
+            state,
+            why,
+            reset: true,
+        })?;
         let settings = self.session.settings.borrow().clone();
 
         let now = view
@@ -961,7 +998,8 @@ impl<D: Catalogue + Enrols> Follower<D> {
             .ok_or_else(|| Idle::waiting("the device's AC output is not measured yet"))?;
         Ok(Steer {
             slot,
-            target: f64::from(known.target),
+            wanted: known.target,
+            may_draw,
             output,
             live: reading_raw(view, targeting.reading_live).is_some_and(|raw| raw != 0),
         })
@@ -1012,7 +1050,7 @@ impl<D: Catalogue + Enrols> Follower<D> {
                 device = %self.device,
                 watts,
                 output = steer.output,
-                target = steer.target,
+                target = steer.aim(),
                 "supplied a meter reading towards the output target"
             ),
             Err(error) => tracing::warn!(device = %self.device, watts, %error, "could not supply a meter reading"),
@@ -1064,7 +1102,7 @@ mod tests {
 
     use crate::growatt::driver::Growatt;
 
-    fn engaged(targets: &Targets, device: &str, slot: u16, target: u16) {
+    fn engaged(targets: &Targets, device: &str, slot: u16, target: i32) {
         targets.change(device, |slots| {
             slots.insert(slot, Slot { target });
         });
@@ -1186,6 +1224,77 @@ mod tests {
     fn the_labels_put_the_mode_where_the_driver_says() {
         let targeting = Growatt.targeting().unwrap();
         assert_eq!(targeting.labels.get(usize::from(targeting.own)), Some(&MODE));
-        assert_eq!(State::LABELS.len(), 5);
+        for state in [
+            State::Off,
+            State::Waiting,
+            State::Tracking,
+            State::Holding,
+            State::Limited,
+            State::Refused,
+        ] {
+            assert!(State::LABELS.contains(&state.as_str()), "{state} is not published");
+        }
+    }
+
+    #[test]
+    fn a_target_may_ask_for_a_draw_down_to_the_ceiling() {
+        let targets = Targets::new(None, 1);
+        let driver = Growatt;
+        engaged(&targets, "d", 1, 110);
+        assert_eq!(
+            targets.claim(&driver, "d", "slot1_output_target", &Value::from(-300)),
+            Claim::Target(1, -300)
+        );
+        assert_eq!(
+            targets.claim(&driver, "d", "slot1_output_target", &Value::from(-700)),
+            Claim::Target(1, -700)
+        );
+        assert!(matches!(
+            targets.claim(&driver, "d", "slot1_output_target", &Value::from(-701)),
+            Claim::Refuse(_)
+        ));
+        targets.set_target("d", 1, -300);
+        let shown = targets.target_views("d");
+        assert_eq!(shown[0].value, "-300");
+        assert_eq!(shown[0].raw, 0xFED4, "as a signed register holds it");
+    }
+
+    #[test]
+    fn a_draw_needs_grid_charging_and_ac_coupling_both() {
+        let targeting = Growatt.targeting().unwrap();
+        let settings = |grid: u16, consent: u16| {
+            [(targeting.grid_charging, grid), (targeting.charge_consent, consent)].map(|(name, raw)| SettingView {
+                register: 0,
+                name,
+                raw,
+                value: raw.to_string(),
+                unit: "",
+            })
+        };
+        assert_eq!(draw_permitted(targeting, &settings(0, 0)), Ok(false));
+        assert_eq!(draw_permitted(targeting, &settings(0, 1)), Ok(false));
+        assert_eq!(
+            draw_permitted(targeting, &settings(1, 0)),
+            Ok(false),
+            "grid charging alone, as a battery_first night slot leaves it, is no consent"
+        );
+        assert_eq!(draw_permitted(targeting, &settings(1, 1)), Ok(true));
+        assert!(matches!(draw_permitted(targeting, &[]), Err((State::Waiting, _))));
+    }
+
+    #[test]
+    fn a_draw_that_is_not_permitted_is_held_at_zero() {
+        let steer = |wanted, may_draw| Steer {
+            slot: 1,
+            wanted,
+            may_draw,
+            output: 0.0,
+            live: true,
+        };
+        assert!(steer(-300, false).aim().abs() < f64::EPSILON);
+        assert!(steer(-300, false).withheld());
+        assert!((steer(-300, true).aim() + 300.0).abs() < f64::EPSILON);
+        assert!((steer(200, false).aim() - 200.0).abs() < f64::EPSILON);
+        assert!(!steer(200, false).withheld());
     }
 }

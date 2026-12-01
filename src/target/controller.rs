@@ -19,6 +19,13 @@
 //!
 //! Its measurement updates every ten seconds, and telemetry repeats it in between, so a frame is only *fresh*
 //! when its device timestamp has moved.
+//!
+//! # Below zero
+//!
+//! A negative target asks the device to draw from the grid, which it does on a reading below its output
+//! while grid charging is allowed; whether that is permitted is decided before the controller sees the
+//! target. The draw is continuous rather than stepped, settles in about twenty seconds, and is capped by
+//! what the battery will take, which falls with its temperature.
 
 use core::time::Duration;
 
@@ -73,27 +80,41 @@ impl Default for Tuning {
 
 impl Tuning {
     /// The output the device can actually make that is nearest `target`: a whole number of steps, a half step
-    /// rounding up.
+    /// rounding up. A draw from the grid is not stepped, so a negative target is reachable as it is.
     pub fn reachable(&self, target: f64) -> f64 {
-        (target / self.step).round() * self.step
+        if target < 0.0 {
+            target
+        } else {
+            (target / self.step).round() * self.step
+        }
     }
 
-    /// Whether `output` is on the step nearest `target`.
+    /// Whether `output` is within half a step of what is reachable of `target`.
     pub fn on_target(&self, target: f64, output: f64) -> bool {
         (self.reachable(target) - output).abs() < self.step / 2.0
     }
 
-    /// The reading that moves `output` to the step nearest `target`: the residual itself, in whole steps.
+    /// The reading that moves `output` to what is reachable of `target`: the residual itself, in whole steps
+    /// while delivering.
     ///
     /// Not scaled up. The device has applied three quarters of a large reading on one occasion and all of it on
     /// another, and a gain that makes up for the first overshoots on the second; the plain residual converges
     /// from below either way. Whole steps, because the device moves in nothing finer: on the step the residual
     /// is zero rather than a fraction of a watt of measurement noise.
     ///
-    /// Never one that asks for less than nothing: the reading is held at `−output`, since in smart self-use a
-    /// reading the device cannot answer by reducing its output may be answered by charging instead.
+    /// A target of zero or more never asks for less than nothing: the reading is held at `−output`, since in
+    /// smart self-use a reading the device cannot answer by reducing its output may be answered by charging
+    /// instead. A negative target asks for exactly that. A draw is continuous, so its reading is in whole
+    /// watts, and zero inside the same half-step band [`Self::on_target`] holds to.
     pub fn reading(&self, target: f64, output: f64) -> i32 {
         let residual = self.reachable(target) - output;
+        if target < 0.0 {
+            return if residual.abs() < self.step / 2.0 {
+                0
+            } else {
+                whole_watts(residual)
+            };
+        }
         let steps = (residual / self.step).round() * self.step;
         whole_watts(steps.max(-output.max(0.0)))
     }
@@ -296,9 +317,12 @@ mod tests {
     use super::*;
 
     /// A device that does what the measurements say: three quarters of a large reading, all of a small one,
-    /// a repeat ignored, a fresh measurement every ten seconds and telemetry every five.
+    /// a repeat ignored, a fresh measurement every ten seconds and telemetry every five. Readings move a
+    /// command clamped at −700 W, as the MPPT's accumulator is, and the output follows it down to `least`:
+    /// zero without grid charging, the battery's cap with it.
     struct Device {
-        output: f64,
+        command: f64,
+        least: f64,
         held: Option<i32>,
         live: bool,
         clock: u32,
@@ -307,18 +331,31 @@ mod tests {
     impl Device {
         fn new(output: f64) -> Self {
             Self {
-                output,
+                command: output,
+                least: 0.0,
                 held: Some(0),
                 live: true,
                 clock: 0,
             }
         }
 
+        /// One that may draw from the grid, down to `cap` watts.
+        fn drawing(output: f64, cap: f64) -> Self {
+            Self {
+                least: -cap,
+                ..Self::new(output)
+            }
+        }
+
+        fn output(&self) -> f64 {
+            self.command.max(self.least)
+        }
+
         fn supply(&mut self, reading: i32) {
             if self.held != Some(reading) {
                 let reading = f64::from(reading);
                 let share = if reading.abs() >= 50.0 { 0.75 } else { 1.0 };
-                self.output = reading.mul_add(share, self.output).max(0.0);
+                self.command = reading.mul_add(share, self.command).clamp(-700.0, 1000.0);
             }
             self.held = Some(reading);
             self.live = true;
@@ -330,8 +367,10 @@ mod tests {
         }
     }
 
-    /// Run the controller against the model for `frames` frames, five seconds apart.
-    fn run(controller: &mut Controller, device: &mut Device, target: f64, start: Instant, frames: u32) {
+    /// Run the controller against the model for `frames` frames, five seconds apart, and return what it
+    /// supplied.
+    fn run(controller: &mut Controller, device: &mut Device, target: f64, start: Instant, frames: u32) -> Vec<i32> {
+        let mut supplied = Vec::new();
         for _ in 0..frames {
             device.clock = device.clock.checked_add(1).unwrap();
             let elapsed = Duration::from_secs(u64::from(device.clock).checked_mul(5).unwrap());
@@ -339,14 +378,16 @@ mod tests {
             let stamp = device.stamp();
             let sample = Sample {
                 at: &stamp,
-                output: device.output,
+                output: device.output(),
                 live: device.live,
                 target,
             };
             if let Some(reading) = controller.step(sample, now) {
                 device.supply(reading);
+                supplied.push(reading);
             }
         }
+        supplied
     }
 
     fn sample(at: &str, output: f64, target: f64) -> Sample<'_> {
@@ -371,9 +412,9 @@ mod tests {
             let mut device = Device::new(from);
             run(&mut controller, &mut device, to, Instant::now(), 40);
             assert!(
-                controller.tuning().on_target(to, device.output),
+                controller.tuning().on_target(to, device.output()),
                 "{from} → {to} ended at {}",
-                device.output
+                device.output()
             );
         }
     }
@@ -519,12 +560,36 @@ mod tests {
     }
 
     #[test]
-    fn a_reading_never_asks_for_less_than_nothing() {
+    fn a_target_of_zero_or_more_never_asks_for_a_charge() {
         let tuning = Tuning::default();
         assert_eq!(tuning.reading(0.0, 100.0), -100);
         assert_eq!(tuning.reading(0.0, 3.0), 0);
         assert_eq!(tuning.reading(110.0, 107.0), 0);
         assert_eq!(tuning.reading(110.0, 100.0), 10);
         assert_eq!(tuning.reading(500.0, 100.0), 400);
+    }
+
+    #[test]
+    fn a_negative_target_asks_for_a_draw() {
+        let tuning = Tuning::default();
+        assert_eq!(tuning.reading(-300.0, 0.0), -300);
+        assert_eq!(tuning.reading(-300.0, 100.0), -400, "through zero in one reading");
+        assert_eq!(tuning.reading(-300.0, -400.0), 100, "back up from a deeper draw");
+        assert_eq!(tuning.reading(0.0, -200.0), 200, "a draw is ended by a target of zero");
+    }
+
+    #[test]
+    fn a_draw_converges_and_reverses() {
+        let mut controller = Controller::default();
+        let mut device = Device::drawing(100.0, 700.0);
+        let start = Instant::now();
+        for to in [-300.0, -100.0, -450.0, 200.0, -200.0] {
+            run(&mut controller, &mut device, to, start, 40);
+            assert!(
+                controller.tuning().on_target(to, device.output()),
+                "→ {to} ended at {}",
+                device.output()
+            );
+        }
     }
 }

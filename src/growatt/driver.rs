@@ -116,6 +116,8 @@ impl Catalogue for Growatt {
             mode_in_effect: registers::WORK_MODE,
             reading_live: registers::METER_CONNECTED,
             grid_charging: registers::GRID_POWER_ALLOWED,
+            charge_consent: registers::AC_COUPLE_ENABLED,
+            draw_ceiling: registers::GRID_DRAW_CEILING,
         })
     }
 

@@ -1124,13 +1124,11 @@ impl Catalogue {
         };
         let targets = (1..=self.slots).filter_map(|slot| {
             let fields = driver.slot_fields(slot)?;
-            let bounds = match driver.setting_named(fields.power)?.shape() {
-                Control::Number { min, max } => Bounds {
-                    min: i32::from(min),
-                    max: i32::from(max),
-                },
+            let (min, max) = match driver.setting_named(fields.power)?.shape() {
+                Control::Number { max, .. } => target::target_bounds(targeting, max),
                 _ => return None,
             };
+            let bounds = Bounds { min, max };
             Some(Entity::output_target(
                 target::target_name(slot)?,
                 fields.mode,

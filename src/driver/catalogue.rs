@@ -349,9 +349,16 @@ pub struct Targeting {
     pub mode_in_effect: &'static str,
     /// The reading that is non-zero while the device acts on a supplied meter reading.
     pub reading_live: &'static str,
-    /// The setting that lets the device charge from the grid. A negative reading may start that charging
-    /// while it is on, so the server refuses to steer the device then.
+    /// The setting that lets the device charge from the grid. On the device it is the only gate on charging
+    /// from a meter reading: while it is on, a reading below the output may be answered by drawing from the
+    /// grid.
     pub grid_charging: &'static str,
+    /// The setting the owner turns on, together with [`Self::grid_charging`], to let a negative target draw
+    /// from the grid. Without it a negative target is held at zero, so a schedule that allows grid charging
+    /// for another mode never lets the meter loop draw by itself.
+    pub charge_consent: &'static str,
+    /// The most the device draws from the grid on a meter reading, watts: the lowest target is its negative.
+    pub draw_ceiling: u16,
 }
 
 /// What a device holds, reports and can be configured with.
