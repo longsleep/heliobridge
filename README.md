@@ -50,6 +50,10 @@ The device talks to it, and Home Assistant both shows it and drives it.
   the LAN, by Modbus, by a LoRa radio, or — for the vendor's documented integration — from the meter
   manufacturer's cloud by way of Growatt's. Writing the figure directly needs none of that: any source
   Home Assistant can read becomes usable, and no account anywhere is involved.
+- **Holds a target output, delivering or charging**, through a work mode of its own, `target_output`: set a
+  number and the device follows it, as often as you like, without the EEPROM wear that rewriting a slot's
+  output power causes. A negative number charges the battery from the grid **at the power you choose**, which
+  the device's own modes cannot do. See [Holding a target output](#holding-a-target-output).
 - **Reads and publishes the datalogger's own configuration** — its network settings, its endpoint, its
   signal strength and the interval it reports on — and identifies the product from the type code the
   device reports, so a device page names the model and one assembled firmware version rather than three
@@ -394,6 +398,116 @@ to say so, because the register still stores and reads back whatever is written 
 ⚠ Write a figure you have measured. The device acts on the reading without checking it against anything it
 measures itself, so a wrong one is obeyed — an import that no load justifies will discharge the battery to
 serve a load that is not there.
+
+## Holding a target output
+
+`target_output` is a slot work mode that only heliobridge offers. Choose it for a slot, set that slot's
+**output target**, and heliobridge keeps the device at that figure:
+
+- **A positive target is power delivered to the house**, like a slot's own output power.
+- **A negative target is power drawn from the grid to charge the battery**, down to −700 W.
+
+Why not just write the slot's output power? Because the device saves that setting to its memory chip on every
+change, and an automation that follows the house's load changes it thousands of times a day. The output
+target is heliobridge's own and costs nothing to change. Behind it, the device is in smart self-use and
+heliobridge supplies the meter reading — the difference between your target and what the device delivers —
+so the device's own controller does the moving.
+
+From Home Assistant: set the slot's **work mode** to `target_output`, then set **Slot 1 output target** (or
+the slot you chose). From the control API:
+
+```sh
+$ heliobridge control PUT /devices/$SERIAL/settings/slot1_work_mode '{"value":"target_output"}'
+$ heliobridge control PUT /devices/$SERIAL/settings/slot1_output_target '{"value":-300}'
+```
+
+Choosing any other work mode for the slot leaves `target_output`. So does changing the slot's work mode in the
+vendor's app: the device's own setting always wins.
+
+### Charging from the grid at a power you choose
+
+With `target_output` you choose how much the battery charges from the grid: a target of −300 charges it at
+300 W and holds it there, and you can change the figure whenever you like — to charge gently through a cheap
+hour, to stay under a fuse or an import limit, or to follow a dynamic tariff from an automation.
+
+The device cannot do this by itself. Its own way to charge from the grid, a `battery_first` slot with grid
+charging allowed, takes whatever the battery accepts, up to about 700 W, and nothing in the vendor's app sets
+how much.
+
+To charge at 300 W:
+
+1. Turn on **Grid power allowed** and **AC couple enabled**. Both are needed; the next section says why.
+2. Set the slot's work mode to `target_output`.
+3. Set its output target to −300.
+
+```sh
+$ heliobridge control PUT /devices/$SERIAL/settings/grid_power_allowed '{"value":1}'
+$ heliobridge control PUT /devices/$SERIAL/settings/ac_couple_enabled '{"value":1}'
+$ heliobridge control PUT /devices/$SERIAL/settings/slot1_work_mode '{"value":"target_output"}'
+$ heliobridge control PUT /devices/$SERIAL/settings/slot1_output_target '{"value":-300}'
+```
+
+The battery sets the ceiling: the device never draws more than about 700 W, and a cold battery takes less
+(see [What the device does](#what-the-device-does)). A target of 0 or above ends the charge.
+
+### What the two grid settings do
+
+A positive target is always followed. Whether a negative one may charge from the grid is decided by two
+switches together:
+
+| Grid power allowed | AC couple enabled | Negative target |
+|---|---|---|
+| off | off or on | **held at 0 W** — the state says `limited` |
+| on | off | **held at 0 W** — the state says `limited` |
+| on | on | **the battery charges from the grid** |
+
+- **Grid power allowed** is the device's own switch for charging from the grid. With it on, the device answers
+  a meter reading below its output by drawing from the grid, which is how a negative target works. The same
+  switch also lets a `battery_first` slot charge from the grid.
+- **AC couple enabled** does nothing on the device itself. In the vendor's app it means "charge from the
+  surplus my other inverters export", and heliobridge reads it the same way: as your consent for the target
+  to draw from the grid.
+
+Two switches, so that turning on grid charging for a night-time `battery_first` charge cannot, by itself, let
+a target draw from the grid. A positive target never asks the device for less than nothing, so it cannot start
+a draw whatever the switches say.
+
+Taking the consent back during a draw — either switch off — ends it. Grid charging off stops the device
+drawing by itself, within a frame; AC coupling off makes the target 0 W from the next frame, and the draw
+winds down from there like any other step.
+
+### What the device does
+
+- **Delivering moves in 10 W steps, rounding down.** A target of 235 W is held at 240 W, the nearest step. A
+  change settles in about 15–20 seconds.
+- **Charging is not stepped**, and settles in about 20 seconds.
+- **A cold battery takes less.** Below about 10 °C the battery asks for a much smaller charging current: on one
+  7 °C morning it took about 450 W, and from the grid 420 W, whatever more was asked for. A target beyond that
+  is out of reach until the battery warms. Charging warms it, and so does delivering.
+- **Switching from charging to delivering takes about a minute**, and longer after a charge held at the
+  battery's limit: the device keeps counting what it was asked for beyond what the battery took, and works
+  that off first. Turning grid charging off straight after a charge, delivering came back after about four
+  minutes; the state says `limited` until it does.
+- **At the discharge floor the inverter stops.** When the battery falls to `charge_limit_lower`, delivering
+  stops, and resumes only once the battery is 5 points above it. Even then the inverter may stay idle: a
+  target was seen to bring nothing back for six minutes. A short spell in `load_first` with some output power
+  restarts it, after about 80 seconds, and the target then works at once.
+
+### The state
+
+**Output target state** says what heliobridge is doing:
+
+| State | Meaning |
+|---|---|
+| `off` | No slot is in `target_output`. |
+| `waiting` | A slot is, but it is not the slot in charge right now, or the device has not reported enough yet. |
+| `tracking` | Moving towards the target. |
+| `holding` | On target. |
+| `limited` | The target cannot be reached right now. Either it asks to charge from the grid and the switches above do not allow it, so 0 W is held instead, or the device has stopped answering — a battery that takes no more, the discharge floor, an idle inverter, or the device still working off a charge. While a charge is held at the battery's limit heliobridge nudges once a minute rather than every 20 seconds, so as not to add to what the device has to work off later. |
+| `refused` | Nothing is being steered, and the reading is withdrawn: a meter is enrolled with the device. A real meter writes the same registers, and the two would fight. |
+
+The log says why on every change of state. While a slot is in `target_output` the meter reading belongs to
+heliobridge, and supplying one yourself is refused.
 
 ## Enrolling an accessory on the local network
 
