@@ -99,8 +99,9 @@ pub enum State {
     Tracking,
     /// On target.
     Holding,
-    /// Steering, and the target cannot be reached: it asks for a draw from the grid that is not permitted,
-    /// which is held at zero.
+    /// Steering, and the target cannot be reached: the device has stopped answering steps towards it — a
+    /// battery that takes no more, the output floor — or the target asks for a draw from the grid that is
+    /// not permitted, which is held at zero.
     Limited,
     /// Something rules steering out, and nothing is supplied until it changes.
     Refused,
@@ -946,6 +947,11 @@ impl<D: Catalogue + Enrols> Follower<D> {
                      coupling turned on"
                         .to_owned(),
                 ),
+            )
+        } else if self.controller.limited() {
+            (
+                State::Limited,
+                Some("the device has stopped answering steps towards the target".to_owned()),
             )
         } else if self.controller.tuning().on_target(target, steer.output) {
             (State::Holding, None)
