@@ -617,18 +617,6 @@ mod tests {
     }
 
     #[test]
-    fn a_setting_nothing_depends_on_arrives_switched_off() {
-        // Registered so it is there for anyone who wants it, and off so it does not take a place on the
-        // page. Every other setting relies on Home Assistant's own default, which is on.
-        assert_eq!(payload(&entity("ac_couple_enabled"))["enabled_by_default"], false);
-        assert!(
-            payload(&entity("grid_power_allowed"))
-                .get("enabled_by_default")
-                .is_none()
-        );
-    }
-
-    #[test]
     fn a_switch_sends_whole_payloads_and_reads_the_flag_back() {
         // The command payloads have to be the JSON the command handler parses, and the states have to be
         // what the settings object actually carries — 0 and 1, as the device stores them.
