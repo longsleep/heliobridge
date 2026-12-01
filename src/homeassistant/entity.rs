@@ -348,7 +348,7 @@ impl Entity {
             shape,
             source: Some(Source::Settings),
             presence: Presence::Device,
-            enabled: !DISABLED.contains(&setting.name()),
+            enabled: true,
             gate: setting
                 .superseded_by()
                 .map(|(setting, values)| Gate::SettingIsNot { setting, values }),
@@ -1460,12 +1460,6 @@ const SPELLED: &[(&str, &str)] = &[
     ("soh", "state of health"),
     ("temp", "temperature"),
 ];
-
-/// Settings published switched off, because nothing is known to depend on them.
-///
-/// Not a judgement that the device ignores them, which is rarely provable — only that this project has
-/// measured no effect. Anyone who wants one enables it in Home Assistant.
-const DISABLED: &[&str] = &["ac_couple_enabled"];
 
 /// Fields whose name would read badly or understate what they do.
 ///
