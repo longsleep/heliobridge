@@ -25,7 +25,11 @@
 //! A negative target asks the device to draw from the grid, which it does on a reading below its output
 //! while grid charging is allowed; whether that is permitted is decided before the controller sees the
 //! target. The draw is continuous rather than stepped, settles in about twenty seconds, and is capped by
-//! what the battery will take, which falls with its temperature.
+//! what the battery will take, which falls with its temperature. Readings past a cap are integrated anyway,
+//! so the device answers the next step back late; the controller counts steps that go unanswered and,
+//! past [`Tuning::stall_after`], reports the target out of reach and, for a draw held at the cap, slows to
+//! one step per keep-alive. A step back the other way keeps its pace, since working off the wind-up takes
+//! several.
 
 use core::time::Duration;
 
@@ -57,6 +61,12 @@ pub struct Tuning {
     /// How long a step is waited for before the next reading is supplied regardless, for a device that does
     /// not move — at a limit, or because it ignored the reading.
     pub patience: Duration,
+    /// How many steps in a row may go unanswered before the controller counts the target as out of reach.
+    /// A draw held there then waits [`Self::keep_alive`] between steps instead of [`Self::patience`]: a
+    /// battery capped by the cold took 430 W while readings kept asking for more, the device integrated them
+    /// anyway, and the first reduction afterwards showed nothing for 27 s. Two, because the first reading
+    /// after a switch may go unanswered on a device that is fine.
+    pub stall_after: u8,
     /// How often a reading is supplied at least, inside the device's two-minute lifetime for one.
     pub keep_alive: Duration,
     /// How long after a write the device may still report holding no reading: `meter_connected` rises one
@@ -72,6 +82,7 @@ impl Default for Tuning {
             complete: 0.7,
             staged_from: 50.0,
             patience: Duration::from_secs(20),
+            stall_after: 2,
             keep_alive: Duration::from_mins(1),
             lapse_grace: Duration::from_secs(30),
         }
@@ -145,6 +156,11 @@ pub struct Controller {
     written: Option<Written>,
     /// A step whose effect is still being waited for.
     waiting: Option<Waiting>,
+    /// Steps towards the current target in a row that the output did not move for.
+    misses: u8,
+    /// Whether the last of them asked for more draw from the grid while the device was already drawing: the
+    /// one case in which further steps wind the device up rather than reach anything.
+    capped: bool,
 }
 
 /// A reading that was supplied.
@@ -171,19 +187,27 @@ impl Waiting {
     /// A large reading counts as answered once the output has moved by most of it. Two fresh frames agreeing
     /// is no sign: the device has paused for one between the two moves of such a step. A small reading lands
     /// in one move, and a zero has no size to wait for, so for those the first fresh frame showing a reading
-    /// held answers them.
-    fn done(&self, tuning: &Tuning, sample: Sample<'_>, now: Instant) -> bool {
-        if now.saturating_duration_since(self.at) >= tuning.patience {
+    /// held answers them — unless the target is out of reach, where a small step that moves nothing would
+    /// otherwise be supplied again on every frame.
+    fn done(&self, tuning: &Tuning, sample: Sample<'_>, now: Instant, patience: Duration, limited: bool) -> bool {
+        if now.saturating_duration_since(self.at) >= patience {
             return true;
         }
         if !sample.live {
             return false;
         }
         let wanted = f64::from(self.reading);
-        if wanted.abs() < tuning.staged_from {
+        if wanted.abs() < tuning.staged_from && !limited {
             return true;
         }
         (sample.output - self.basis) * wanted.signum() >= tuning.complete * wanted.abs()
+    }
+
+    /// Whether the output moved for the step at all: half a step its way, from where it began. A zero, or
+    /// anything under a step, asked for nothing visible and says nothing either way.
+    fn answered(&self, tuning: &Tuning, sample: Sample<'_>) -> Option<bool> {
+        let wanted = f64::from(self.reading);
+        (wanted.abs() >= tuning.step).then(|| (sample.output - self.basis) * wanted.signum() >= tuning.step / 2.0)
     }
 
     /// Where the output is heading: the basis moved by all of the reading, which is the most the device has
@@ -205,6 +229,31 @@ impl Controller {
     /// How it is tuned.
     pub const fn tuning(&self) -> &Tuning {
         &self.tuning
+    }
+
+    /// Whether the target is out of reach: the device has left enough steps towards it unanswered that it is
+    /// at a limit — a battery that takes no more, the output floor, an inverter that stopped — or still
+    /// working off a wind-up.
+    pub const fn limited(&self) -> bool {
+        self.misses >= self.tuning.stall_after
+    }
+
+    /// How long a step is waited for: the patience, or the keep-alive while a draw is held at the battery's
+    /// cap. There, every further step winds the device up and nothing is gained; anywhere else an unanswered
+    /// step may be one of several the device needs to work off a wind-up in the other direction, so the pace
+    /// stays.
+    const fn patience(&self) -> Duration {
+        if self.limited() && self.capped {
+            self.tuning.keep_alive
+        } else {
+            self.tuning.patience
+        }
+    }
+
+    /// Forget the unanswered steps.
+    const fn clear(&mut self) {
+        self.misses = 0;
+        self.capped = false;
     }
 
     /// Start afresh, as after the slot was out of charge.
@@ -243,18 +292,34 @@ impl Controller {
             .is_some_and(|written| now.saturating_duration_since(written.at) < self.tuning.lapse_grace);
         if !sample.live && !recent {
             self.aimed = Some(sample.target);
+            self.clear();
             return Some(self.write(0, 0, sample.output, now));
         }
 
         let retarget = self
             .aimed
             .is_some_and(|aimed| (aimed - sample.target).abs() >= self.tuning.retarget);
+        // A new target, or one reached, starts the count of unanswered steps afresh.
+        if retarget || self.tuning.on_target(sample.target, sample.output) {
+            self.clear();
+        }
+        let limited = self.limited();
         // Where the output is taken to be, and the part of a step still landing that the next one adds to.
         let (from, carried) = match self.waiting {
             // A new target: what is still landing is counted as landed.
             Some(waiting) if retarget && waiting.reading != 0 => (waiting.heading(), Some(waiting)),
             Some(_) if retarget => (sample.output, None),
-            Some(waiting) if fresh && waiting.done(&self.tuning, sample, now) => (sample.output, None),
+            Some(waiting) if fresh && waiting.done(&self.tuning, sample, now, self.patience(), limited) => {
+                match waiting.answered(&self.tuning, sample) {
+                    Some(true) => self.clear(),
+                    Some(false) => {
+                        self.misses = self.misses.saturating_add(1);
+                        self.capped = waiting.reading < 0 && sample.output < -self.tuning.step / 2.0;
+                    }
+                    None => {}
+                }
+                (sample.output, None)
+            }
             None if retarget || fresh => (sample.output, None),
             Some(_) | None => return self.keep_alive(now),
         };
@@ -590,6 +655,64 @@ mod tests {
                 "→ {to} ended at {}",
                 device.output()
             );
+            assert!(!controller.limited());
         }
+    }
+
+    #[test]
+    fn a_draw_past_the_batterys_cap_stops_being_pushed() {
+        // Measured: at 7 °C the battery took 430 W whatever the reading asked for, the device integrated the
+        // readings anyway, and the first reduction afterwards showed nothing for 27 s.
+        let mut controller = Controller::default();
+        let mut device = Device::drawing(0.0, 430.0);
+        let start = Instant::now();
+        run(&mut controller, &mut device, -600.0, start, 36);
+        assert!(controller.limited(), "the cap is found");
+        // Once found, a step a minute, each after the zero a repeat needs, rather than one every twenty
+        // seconds.
+        let later = run(&mut controller, &mut device, -600.0, start, 24);
+        let pushes = later.iter().filter(|reading| **reading != 0).count();
+        assert!(pushes <= 2, "pushed {later:?} in two minutes at the cap");
+        // A new target is a fresh start, and the wind-up is worked off.
+        run(&mut controller, &mut device, -300.0, start, 60);
+        assert!(
+            controller.tuning().on_target(-300.0, device.output()),
+            "ended at {}",
+            device.output()
+        );
+        assert!(!controller.limited());
+    }
+
+    #[test]
+    fn a_device_that_answers_late_once_is_not_limited() {
+        // The first reading after a switch may go unanswered on a device that is fine.
+        let mut controller = Controller::default();
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        assert_eq!(controller.step(sample("a", 0.0, 200.0), at(0)), Some(200));
+        assert_eq!(
+            controller.step(sample("b", 0.0, 200.0), at(25)),
+            Some(0),
+            "unanswered: a zero first"
+        );
+        assert!(!controller.limited());
+    }
+
+    #[test]
+    fn after_a_draw_the_way_back_keeps_its_pace() {
+        // Measured: a draw was followed by grid charging turned off and a target of 110 W. The output sat at
+        // zero while the device worked off what the draw had accumulated, and reached 110 W four minutes on.
+        let mut controller = Controller::default();
+        let mut device = Device::drawing(0.0, 430.0);
+        let start = Instant::now();
+        run(&mut controller, &mut device, -600.0, start, 36);
+        // Grid charging off: the output stops at zero, and the accumulated draw stays.
+        device.least = 0.0;
+        let back = run(&mut controller, &mut device, 110.0, start, 60);
+        assert!(
+            controller.tuning().on_target(110.0, device.output()),
+            "ended at {} after {back:?}",
+            device.output()
+        );
     }
 }
