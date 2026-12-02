@@ -161,6 +161,9 @@ pub struct Controller {
     /// Whether the last of them asked for more draw from the grid while the device was already drawing: the
     /// one case in which further steps wind the device up rather than reach anything.
     capped: bool,
+    /// Which way the unanswered steps asked: up for more output, or down for less. A new target that asks the
+    /// same way meets the same limit, so it does not start the count afresh.
+    pushing_up: bool,
 }
 
 /// A reading that was supplied.
@@ -254,6 +257,7 @@ impl Controller {
     const fn clear(&mut self) {
         self.misses = 0;
         self.capped = false;
+        self.pushing_up = false;
     }
 
     /// Start afresh, as after the slot was out of charge.
@@ -299,8 +303,12 @@ impl Controller {
         let retarget = self
             .aimed
             .is_some_and(|aimed| (aimed - sample.target).abs() >= self.tuning.retarget);
-        // A new target, or one reached, starts the count of unanswered steps afresh.
-        if retarget || self.tuning.on_target(sample.target, sample.output) {
+        // A target reached starts the count of unanswered steps afresh, and so does a new one that asks the
+        // other way. A new one asking the same way, from where the device has stopped, meets the same limit:
+        // the device at its floor stays out of reach whatever an automation asks of it next.
+        let on_target = self.tuning.on_target(sample.target, sample.output);
+        let up = self.tuning.reachable(sample.target) > sample.output;
+        if on_target || (retarget && (self.misses == 0 || up != self.pushing_up)) {
             self.clear();
         }
         let limited = self.limited();
@@ -315,6 +323,7 @@ impl Controller {
                     Some(false) => {
                         self.misses = self.misses.saturating_add(1);
                         self.capped = waiting.reading < 0 && sample.output < -self.tuning.step / 2.0;
+                        self.pushing_up = waiting.reading > 0;
                     }
                     None => {}
                 }
@@ -696,6 +705,26 @@ mod tests {
             "unanswered: a zero first"
         );
         assert!(!controller.limited());
+    }
+
+    #[test]
+    fn a_new_target_beyond_the_same_limit_stays_limited() {
+        // Measured: at its discharge floor the device moved for nothing, and an automation's new target every
+        // few minutes reset the count each time, so the state went back and forth between tracking and limited.
+        let mut controller = Controller::default();
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        assert_eq!(controller.step(sample("a", 0.0, 200.0), at(0)), Some(200));
+        assert_eq!(controller.step(sample("b", 0.0, 200.0), at(25)), Some(0));
+        assert_eq!(controller.step(sample("c", 0.0, 200.0), at(35)), Some(200));
+        assert_eq!(controller.step(sample("d", 0.0, 200.0), at(60)), Some(0));
+        assert!(controller.limited(), "two steps up went unanswered");
+        // More output again, still out of reach.
+        controller.step(sample("e", 0.0, 240.0), at(70));
+        assert!(controller.limited(), "a new target the same way meets the same floor");
+        // Less than nothing: the other way, which the floor says nothing about.
+        controller.step(sample("f", 0.0, -100.0), at(80));
+        assert!(!controller.limited(), "a target the other way starts afresh");
     }
 
     #[test]
