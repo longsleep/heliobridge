@@ -295,6 +295,20 @@ Energy dashboard, use the device's energy counters (PV energy today, Battery cha
 discharge energy today), which agree with the measured side. Telemetry is published once the device has
 said which product it is, a few seconds into each session.
 
+**On a stack of battery packs, an expansion pack is published by its serial, not by where the device lists
+it.** The device reports each pack in a block of registers, but a block is a slot: the base unit's battery
+hands the expansion packs slots 2–4 in the order it hears them, again at every start-up and whenever one drops
+off its bus, so the pack in block 2 one morning can be in block 4 the next. Battery 1 is always the base
+unit's own pack. The expansion packs are numbered from 2 in the order their serials sort, so a pack keeps its
+number through any reshuffle, and **Battery N serial number** says which pack, by the label on it, that is.
+Adding or replacing a pack can renumber the others once. A pack seen for the first time is published from its
+second frame, so that a serial is only taken on once it has been seen twice. While packs change slots, a
+slot can for a moment hold the first half of one pack's serial and the second half of another's, and that
+serial must not become a pack. The heater and fault words, which carry a bit per slot, are moved to the packs
+too. While the unit runs, packs change slots only when something has gone wrong, such as a pack dropping off
+the battery's internal bus; each move is logged, and for that one frame a reading can land on the wrong pack.
+The cell voltages are Battery 1's alone, so they do not say whether a stack is balanced.
+
 **Commands** arrive as a JSON object on `heliobridge/<serial>/set`, naming a setting and a value — which is
 what the discovery messages tell Home Assistant to send, and what `mosquitto_pub` can send by hand:
 
@@ -699,6 +713,9 @@ wants one to persist writes it again inside that window. The device reports what
 
 A `{key}` is a field name or a register number. The config space is 146 registers, 0 to 145; the device
 volunteers 32 of them on connect and answers the rest only when asked.
+
+The telemetry routes report the device's registers as they are, so on a stack `battery2_*` means *block 2*,
+whichever pack is in it; `battery2_serial` says which. Only Home Assistant gets the packs sorted out.
 
 ### Without curl
 

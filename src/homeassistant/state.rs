@@ -20,8 +20,10 @@ use crate::driver::catalogue::PowerFlows;
 use crate::homeassistant::broker::Publication;
 use crate::homeassistant::entity::Entity;
 use crate::homeassistant::entity::{
-    CELL_SPREAD, CONVERSION_LOSS, FIRMWARE_VERSION, HEATER_STATE, HEATERS, LAST_UPDATE, RESTING_VOLTAGE, SOC_CREDIBLE,
+    CELL_SPREAD, CONVERSION_LOSS, FIRMWARE_VERSION, HEATER_STATE, HEATERS, LAST_UPDATE, RESTING_VOLTAGE, SLOT_WORDS,
+    SOC_CREDIBLE,
 };
+use crate::homeassistant::packs::{Settled, slot_field};
 use crate::homeassistant::rest::Resting;
 use crate::homeassistant::topics::{OFFLINE, ONLINE};
 
@@ -71,7 +73,7 @@ impl StatePayload {
         if let Some(spread) = cell_spread(view).filter(|_| fields.contains(CELL_SPREAD)) {
             object.insert(CELL_SPREAD.to_owned(), json!(spread));
         }
-        heaters(&mut object, view, fields);
+        heaters(&mut object, raw(view, HEATER_STATE), fields);
         // Both fields are absent until the pack has rested long enough to measure, which leaves their
         // entities unavailable rather than showing a live figure that cannot answer the question.
         if let Some(resting) = resting {
@@ -85,6 +87,36 @@ impl StatePayload {
             }
         }
         Self(object)
+    }
+
+    /// Put each pack's readings under the pack, rather than under the slot the frame found it in.
+    ///
+    /// On a stack the expansion packs' fields and the per-slot words are replaced outright by what this frame
+    /// settled (see [`crate::homeassistant::packs`]), including where that is nothing: a field left out keeps
+    /// its entity's last reading, where one published from a slot holding a serial not yet taken on could be
+    /// nobody's. On a single pack the frame stands as it is.
+    pub fn place(&mut self, settled: &Settled, fields: &Fields) {
+        if !settled.stacked {
+            return;
+        }
+        self.0.retain(|key, _| !slot_bound(key));
+        for (key, value) in &settled.readings {
+            if fields.contains(key) {
+                // A serial is text however it reads: one of digits alone is still not a number.
+                let value = if key.ends_with("_serial") {
+                    json!(value)
+                } else {
+                    quantity(value)
+                };
+                self.0.insert(key.clone(), value);
+            }
+        }
+        for (name, word) in &settled.words {
+            if fields.contains(name) {
+                self.0.insert((*name).to_owned(), json!(word));
+            }
+        }
+        heaters(&mut self.0, settled.word(HEATER_STATE), fields);
     }
 
     /// The settings a session has read back.
@@ -253,15 +285,10 @@ fn measured(object: &mut Map<String, Value>, view: &TelemetryView, fields: &Fiel
 /// Each pack's heater, decoded from the BMS's heater word: bit n is pack n+1's relay (F184).
 ///
 /// Only the packs the catalogue publishes are written, so an unattached pack's bit, always clear, never
-/// reaches the broker. Nothing at all while the word is missing from the frame, rather than a row of *Not
-/// running* that nothing measured.
-fn heaters(object: &mut Map<String, Value>, view: &TelemetryView, fields: &Fields) {
-    let Some(word) = view
-        .readings
-        .iter()
-        .find(|reading| reading.name == HEATER_STATE)
-        .map(|reading| reading.raw)
-    else {
+/// reaches the broker. Nothing at all while the word is missing, rather than a row of *Not running* that
+/// nothing measured.
+fn heaters(object: &mut Map<String, Value>, word: Option<u16>, fields: &Fields) {
+    let Some(word) = word else {
         return;
     };
     for (key, bit) in HEATERS.into_iter().zip(0_u32..) {
@@ -270,6 +297,22 @@ fn heaters(object: &mut Map<String, Value>, view: &TelemetryView, fields: &Field
             object.insert(key.to_owned(), json!(if on { "1" } else { "0" }));
         }
     }
+}
+
+/// Whether a field moves with the pack slots: an expansion pack's reading, a word with a bit per slot, or a
+/// heater decoded from one.
+fn slot_bound(key: &str) -> bool {
+    SLOT_WORDS.contains(&key)
+        || HEATERS.contains(&key)
+        || slot_field(key).is_some_and(|(slot, _)| (2..=4).contains(&slot))
+}
+
+/// A reading's raw value, by name.
+fn raw(view: &TelemetryView, name: &str) -> Option<u16> {
+    view.readings
+        .iter()
+        .find(|reading| reading.name == name)
+        .map(|reading| reading.raw)
 }
 
 /// The spread between the highest and lowest cell, in millivolts.

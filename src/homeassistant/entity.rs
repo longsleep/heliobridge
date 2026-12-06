@@ -207,6 +207,14 @@ pub const HEATERS: [&str; 4] = [
     "battery4_heater",
 ];
 
+/// The words that carry one bit per pack slot, bit n for slot n+1: the heater state, and the BMS's fault word.
+///
+/// Bits for slots rather than packs, which is why they move with the slots (see [`super::packs`]).
+pub const SLOT_WORDS: [&str; 2] = [HEATER_STATE, "battery_faults"];
+
+/// Each expansion pack's serial: the entry at index n is pack n+2's. The base unit's pack reports none.
+pub const PACK_SERIALS: [&str; 3] = ["battery2_serial", "battery3_serial", "battery4_serial"];
+
 /// The control that supplies a meter reading to the device.
 pub const METER_READING: &str = "supplied_meter_reading";
 
@@ -854,6 +862,27 @@ impl Entity {
         }
     }
 
+    /// The serial of one expansion pack, as printed on it.
+    ///
+    /// What says which physical pack "Battery 3" is: the number is heliobridge's, given in the order the
+    /// serials sort, and the label on the pack is the only thing a person can check it against.
+    pub fn pack_serial(key: &'static str, pack: u16) -> Self {
+        Self {
+            key,
+            name: format!("Battery {pack} serial number"),
+            component: Component::Sensor,
+            device_class: None,
+            unit: None,
+            category: Some(Category::Diagnostic),
+            precision: None,
+            shape: Shape::Reading(None),
+            source: Some(Source::Telemetry),
+            presence: Presence::Device,
+            enabled: true,
+            gate: None,
+        }
+    }
+
     /// The power the unit consumes itself: PV in, less what went into the battery and out of the AC side.
     ///
     /// Only where all three are measured, so the balance closes on measurements rather than on the
@@ -1085,6 +1114,13 @@ impl Catalogue {
         } else {
             Vec::new()
         };
+        // Likewise each attached expansion pack's serial. Text, so the readings above leave it out.
+        let serials = PACK_SERIALS
+            .into_iter()
+            .zip(2_u16..)
+            .filter(|(key, _)| reported.contains(key))
+            .map(|(key, pack)| Entity::pack_serial(key, pack))
+            .filter(|entity| self.includes(entity));
         let reported = self.reported(&readings);
 
         readings
@@ -1102,6 +1138,7 @@ impl Catalogue {
             ])
             .chain([Entity::cell_spread(), Entity::resting_voltage(), Entity::soc_credible()])
             .chain(heaters)
+            .chain(serials)
             // An action has nothing to publish but a control, so refusing writes withdraws it entirely
             // rather than downgrading it to a reading the way a setting does. The meter controls go the
             // same way: both are write-only, so read-only versions of them would be entities that can

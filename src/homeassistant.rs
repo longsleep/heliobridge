@@ -20,12 +20,14 @@
 //! - [`entity`] — which Home Assistant entity each register becomes, derived from the register maps.
 //! - [`discovery`] — the retained messages announcing those entities.
 //! - [`state`] — the JSON objects their values arrive in.
+//! - [`packs`] — which battery pack each block of per-pack registers describes, on a stack.
 //! - [`publisher`] — what to say and when: one task holding the broker connection, and one per device.
 
 pub mod broker;
 pub mod command;
 pub mod discovery;
 pub mod entity;
+pub mod packs;
 pub mod publisher;
 pub mod rest;
 pub mod state;

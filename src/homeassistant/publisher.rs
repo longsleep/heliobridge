@@ -37,6 +37,7 @@ use crate::homeassistant::discovery::{DeviceBlock, Discovery};
 use crate::homeassistant::entity::{
     Catalogue, Component, Entity, FIRMWARE_VERSION, Gate, LAST_UPDATE, METER_READING, Source, WITHDRAW_METER_READING,
 };
+use crate::homeassistant::packs::PackSlots;
 use crate::homeassistant::rest::RestWatch;
 use crate::homeassistant::state::{Fields, StatePayload};
 use crate::homeassistant::topics::{OFFLINE, ONLINE, Topics};
@@ -282,6 +283,7 @@ impl<D: Registers + Describes + Enrols> Publisher<D> {
                     fields: Fields::default(),
                     gates: HashMap::new(),
                     rest: RestWatch::default(),
+                    packs: PackSlots::default(),
                     book: self.targets.subscribe(),
                     targets: self.targets.clone(),
                     target: None,
@@ -497,6 +499,8 @@ struct Link<D> {
     gates: HashMap<&'static str, &'static [u8]>,
     /// How long the pack has been idle, and the last cell voltage measured while it was.
     rest: RestWatch,
+    /// Which expansion pack sits in which slot.
+    packs: PackSlots,
     /// Every device's output targets, as they change.
     book: watch::Receiver<Book>,
     /// The same record, for the views it renders.
@@ -787,6 +791,9 @@ impl<D: Registers + Describes> Link<D> {
         // Every frame, not only the one that changes presence: the staleness sensor is what makes a reading
         // that looks wrong answerable, and it moves each time.
         self.publish_presence();
+        // Here and not in the publish, which a broker reconnect repeats: a frame counted twice would vouch for a
+        // new serial on its own.
+        self.packs.settle(&view);
         self.publish_telemetry(&view);
         self.publish_gates();
     }
@@ -1046,7 +1053,8 @@ impl<D: Registers + Describes> Link<D> {
         if self.session.identity.borrow().is_none() {
             return;
         }
-        let payload = StatePayload::telemetry(view, &self.fields, resting, flows);
+        let mut payload = StatePayload::telemetry(view, &self.fields, resting, flows);
+        payload.place(self.packs.settled(), &self.fields);
         if payload.is_empty() {
             return;
         }
@@ -1304,6 +1312,7 @@ mod tests {
         TelemetryView,
     };
     use crate::growatt::driver::Growatt;
+    use crate::homeassistant::packs::PackSlots;
     use crate::homeassistant::rest::RestWatch;
     use crate::target::Targets;
     use std::collections::HashMap;
@@ -1428,6 +1437,7 @@ mod tests {
             fields: Fields::default(),
             gates: HashMap::new(),
             rest: RestWatch::default(),
+            packs: PackSlots::default(),
             book: targets.subscribe(),
             targets,
             target: None,
