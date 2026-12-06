@@ -293,6 +293,18 @@ pub const READ_REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 /// on one that was struggling, so five seconds covers both without holding reads long enough to matter.
 pub const ACK_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How far a session has come towards its settings resync, which needs both a subscription — a read is a
+/// publish the device has to be subscribed to receive — and the identity report naming the product.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Readiness {
+    /// Connected, not yet subscribed.
+    Connected,
+    /// Subscribed; the resync waits for the identity report if it has not arrived.
+    Subscribed,
+    /// The resync has been queued, once and for the rest of the session.
+    Resyncing,
+}
+
 /// Why a session ended.
 #[derive(Debug, Snafu)]
 #[snafu(visibility(pub))]
@@ -370,7 +382,8 @@ pub struct Session<S, D: Driver> {
     /// What the bytes mean. One driver, shared by every session and by the tasks they spawn.
     driver: Arc<D>,
     device_id: Option<String>,
-    subscribed: bool,
+    /// How far the session has come towards its settings resync.
+    readiness: Readiness,
     stats: SessionStats,
     clock: Clock,
     send_time_push: bool,
@@ -517,7 +530,7 @@ where
             stream: PacketStream::new(stream, MAX_PACKET_LEN),
             driver,
             device_id: None,
-            subscribed: false,
+            readiness: Readiness::Connected,
             stats: SessionStats::default(),
             clock,
             send_time_push: true,
@@ -803,7 +816,9 @@ where
                 for (filter, requested) in &subscribe.filters {
                     tracing::info!(filter, requested, granted = GRANTED_QOS, "subscription");
                 }
-                self.subscribed = true;
+                if self.readiness == Readiness::Connected {
+                    self.readiness = Readiness::Subscribed;
+                }
                 self.send(&Packet::SubAck {
                     packet_id: subscribe.packet_id,
                     granted,
@@ -811,7 +826,7 @@ where
                 .await?;
 
                 // Only now: a read is a publish the device has to be subscribed to receive.
-                self.begin_resync();
+                self.begin_resync_when_ready();
                 self.send_pending_read().await?;
             }
 
@@ -915,8 +930,14 @@ where
         // Cloned so the driver is not borrowed from `self` while `self` is handed to it as the sink. An
         // `Arc` clone per frame is nothing beside decoding one.
         let driver = Arc::clone(&self.driver);
+        let device_type = self.device_type().map(str::to_owned);
         let mut reported = Reported { session: self, payload };
-        driver.report(frame, &mut reported);
+        driver.report(frame, device_type.as_deref(), &mut reported);
+    }
+
+    /// The product the device named itself as, once its identity report has said.
+    fn device_type(&self) -> Option<&str> {
+        self.identity.as_ref().and_then(|held| held.get("device_type"))
     }
 
     /// Publish the server's wall-clock time to the device.
@@ -1071,13 +1092,22 @@ where
         self.stream.send(packet).await.context(StreamSnafu)
     }
 
-    /// Queue every setting for reading back, and start the sequence.
+    /// Queue every setting for reading back, and start the sequence, once both things it needs are there.
     ///
     /// Switch positions never appear in periodic telemetry. Without this they are visible only in the hourly
     /// settings snapshot, so a server that restarts mid-hour would have nothing to say about them for up to
     /// an hour — or would guess, which is worse.
-    fn begin_resync(&mut self) {
-        for entry in self.driver.settings(self.slots) {
+    ///
+    /// It waits for the subscription, since a read is a publish the device has to be subscribed to receive,
+    /// and for the identity report, since which settings exist depends on the product: a NOAH has no
+    /// register 322 to read. The report arrives a few seconds into a session, and once.
+    fn begin_resync_when_ready(&mut self) {
+        if self.readiness != Readiness::Subscribed || self.identity.is_none() {
+            return;
+        }
+        self.readiness = Readiness::Resyncing;
+        let device_type = self.device_type().map(str::to_owned);
+        for entry in self.driver.settings(device_type.as_deref(), self.slots) {
             self.reads.push_back(PendingRead {
                 entry,
                 purpose: ReadPurpose::Resync,
@@ -1256,6 +1286,7 @@ where
         let reported: Vec<u16> = report.fields.iter().map(|field| field.register.number()).collect();
         self.identity.get_or_insert_with(Described::default).absorb(report);
         self.note_product();
+        self.begin_resync_when_ready();
         self.publish_identity(&reported);
     }
 
@@ -1341,7 +1372,7 @@ where
         tracing::info!(known, "settings resynchronised");
 
         for (register, raw) in &self.settings {
-            let Some(entry) = self.driver.setting(*register) else {
+            let Some(entry) = self.driver.setting(self.device_type(), *register) else {
                 continue;
             };
             // Names the direction: a bare "setting" reads as the verb, and this writes nothing.
@@ -1419,7 +1450,11 @@ where
                 if verify.is_empty() {
                     // Nothing to read back — a read or a time push. Answer immediately so the caller is not
                     // left waiting for a confirmation that will never come.
-                    drop(reply.send(Outcome::read_back(&self.driver.describe(Register(0)), None, Raw(0))));
+                    drop(reply.send(Outcome::read_back(
+                        &self.driver.describe(self.device_type(), Register(0)),
+                        None,
+                        Raw(0),
+                    )));
                     return Ok(());
                 }
 
@@ -1465,7 +1500,7 @@ where
     ) {
         // Readable but undocumented registers are the driver's problem to describe: reading one is
         // harmless and a value is still a fact, it simply has no name to render it with.
-        let entry = self.driver.describe(register);
+        let entry = self.driver.describe(self.device_type(), register);
 
         self.reads.push_front(PendingRead {
             entry,
@@ -1562,7 +1597,7 @@ where
     fn prepare(&self, command: &Command) -> Result<Outgoing, SessionError> {
         let device_id = self.device_id.clone().unwrap_or_default();
         self.driver
-            .prepare(&device_id, command)
+            .prepare(&device_id, self.device_type(), command)
             .map_err(|error| SessionError::Encode {
                 source: Box::new(error),
             })
@@ -1578,7 +1613,7 @@ where
             .iter()
             .filter_map(|(register, raw)| {
                 self.driver
-                    .setting(*register)
+                    .setting(self.device_type(), *register)
                     .map(|entry| SettingView::new(&entry, *raw))
             })
             .collect();
@@ -1921,7 +1956,7 @@ where
     /// Emit a decoded telemetry frame: a short line at `info`, every field at `trace`.
     fn log_telemetry(&self, telemetry: &Telemetry<'_>) {
         let field = |name: &str| telemetry.value(name).unwrap_or(f64::NAN);
-        let device_type = self.identity.as_ref().and_then(|held| held.get("device_type"));
+        let device_type = self.device_type();
         let flows = self.driver.power_flows(device_type);
         let measured = flows.measure(|name| telemetry.value(name));
         // Named and valued as Home Assistant has them, so a log line and a dashboard can be read against each
@@ -2359,11 +2394,38 @@ mod tests {
         assert!(replies.iter().any(|p| matches!(p, Packet::ConnAck { .. })));
     }
 
+    /// The identity report a device of `device_type` volunteers, cut down to the one entry that matters here.
+    fn identity_packet(device_type: &str) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&1_u16.to_be_bytes());
+        body.push(0);
+        body.extend_from_slice(&13_u16.to_be_bytes());
+        body.extend_from_slice(&u16::try_from(device_type.len()).expect("short").to_be_bytes());
+        body.extend_from_slice(device_type.as_bytes());
+        let frame = Frame::new(MessageType::IdentityReport, SERIAL, &body).expect("build");
+        publish_packet(&frame.to_wire(), 90)
+    }
+
+    /// The registers a session asked for, in order.
+    fn reads_in(replies: &[u8]) -> Vec<u16> {
+        packets(replies)
+            .into_iter()
+            .filter_map(|packet| match packet {
+                Packet::Publish(publish) => Frame::parse(&publish.payload)
+                    .ok()
+                    .filter(|frame| frame.message_type() == MessageType::ReadSingleRegister)
+                    .and_then(|frame| frame.u16_at(38).map(Raw::get)),
+                _ => None,
+            })
+            .collect()
+    }
+
     #[tokio::test]
     async fn a_read_is_issued_after_subscribing() {
         // Only after SUBACK: a read is a publish, and the device has to be subscribed to receive it.
         let mut script = connect_packet();
         script.extend_from_slice(&subscribe_packet());
+        script.extend_from_slice(&identity_packet("72"));
         let (replies, _) = drive(&script).await;
         let replies = packets(&replies);
 
@@ -2382,11 +2444,35 @@ mod tests {
         assert_eq!(frame.wire_len(), 44);
 
         // Nothing is published before the subscription; a read sent then would be lost.
-        let (before, _) = drive(&connect_packet()).await;
+        let mut early = connect_packet();
+        early.extend_from_slice(&identity_packet("72"));
+        let (before, _) = drive(&early).await;
         assert!(
             !packets(&before).iter().any(|p| matches!(p, Packet::Publish(_))),
             "no read should be issued before the device subscribes"
         );
+    }
+
+    #[tokio::test]
+    async fn the_resync_waits_for_the_device_to_say_what_it_is() {
+        // Which settings exist depends on the product, and a read the device ignores costs its timeout.
+        let mut script = connect_packet();
+        script.extend_from_slice(&subscribe_packet());
+        let (replies, _) = drive(&script).await;
+        assert_eq!(reads_in(&replies), Vec::<u16>::new());
+    }
+
+    #[tokio::test]
+    async fn a_noah_is_resynced_from_its_own_map() {
+        let mut script = connect_packet();
+        script.extend_from_slice(&subscribe_packet());
+        script.extend_from_slice(&identity_packet("61"));
+        script.extend_from_slice(&read_response(250, 100));
+        script.extend_from_slice(&read_response(251, 5));
+
+        let (replies, _) = drive(&script).await;
+        // 252 is the NOAH's default output power; a NEXA would be asked for 303 next.
+        assert_eq!(reads_in(&replies), vec![250, 251, 252]);
     }
 
     /// A read response for one register, as the device would answer.
@@ -2403,20 +2489,13 @@ mod tests {
     async fn answering_a_read_advances_to_the_next_register() {
         let mut script = connect_packet();
         script.extend_from_slice(&subscribe_packet());
+        script.extend_from_slice(&identity_packet("72"));
         // Answer the first two registers of the resync set: 250 then 251.
         script.extend_from_slice(&read_response(250, 100));
         script.extend_from_slice(&read_response(251, 5));
 
         let (replies, stats) = drive(&script).await;
-        let reads: Vec<u16> = packets(&replies)
-            .into_iter()
-            .filter_map(|packet| match packet {
-                Packet::Publish(publish) => Frame::parse(&publish.payload)
-                    .ok()
-                    .and_then(|frame| frame.u16_at(38).map(Raw::get)),
-                _ => None,
-            })
-            .collect();
+        let reads = reads_in(&replies);
 
         // Three reads issued: the initial one, then one after each answer.
         assert_eq!(reads, vec![250, 251, 303], "each answer should trigger the next read");
@@ -2428,19 +2507,12 @@ mod tests {
     async fn a_stray_read_response_is_kept_but_does_not_advance_the_sequence() {
         let mut script = connect_packet();
         script.extend_from_slice(&subscribe_packet());
+        script.extend_from_slice(&identity_packet("72"));
         // Answer a register that was not asked for.
         script.extend_from_slice(&read_response(327, 1));
 
         let (replies, stats) = drive(&script).await;
-        let reads: Vec<u16> = packets(&replies)
-            .into_iter()
-            .filter_map(|packet| match packet {
-                Packet::Publish(publish) => Frame::parse(&publish.payload)
-                    .ok()
-                    .and_then(|frame| frame.u16_at(38).map(Raw::get)),
-                _ => None,
-            })
-            .collect();
+        let reads = reads_in(&replies);
 
         // Only the initial read. A stray answer must not skip the register still being awaited.
         assert_eq!(reads, vec![250]);

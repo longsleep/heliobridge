@@ -24,7 +24,7 @@ use crate::growatt::product::Product;
 use crate::growatt::v7::encode::EncodeError;
 use crate::growatt::v7::frame::Frame;
 use crate::growatt::v7::network;
-use crate::growatt::v7::registers::{self, CONFIG_REGISTER_LAST, HoldingRegister, InputRegister, SLOT_COUNT};
+use crate::growatt::v7::registers::{self, CONFIG_REGISTER_LAST, HoldingRegister, InputRegister, Map, SLOT_COUNT};
 use crate::growatt::v7::version::FirmwareVersion;
 use crate::growatt::{Codec, peek_version};
 use crate::growatt::{catalogue, commands, firmware, report};
@@ -62,22 +62,22 @@ impl Catalogue for Growatt {
     type Measurement = InputRegister;
     type ConfigField = catalogue::ConfigField;
 
-    fn settings(&self, slots: u16) -> Vec<Self::Setting> {
-        HoldingRegister::resync_set(slots.min(SLOT_COUNT))
+    fn settings(&self, device_type: Option<&str>, slots: u16) -> Vec<Self::Setting> {
+        HoldingRegister::resync_set(map(device_type), slots.min(SLOT_COUNT))
     }
 
-    fn setting(&self, register: Register) -> Option<Self::Setting> {
-        HoldingRegister::lookup(register)
+    fn setting(&self, device_type: Option<&str>, register: Register) -> Option<Self::Setting> {
+        HoldingRegister::lookup(map(device_type), register)
     }
 
-    fn setting_named(&self, name: &str) -> Option<Self::Setting> {
-        HoldingRegister::resync_set(SLOT_COUNT)
+    fn setting_named(&self, device_type: Option<&str>, name: &str) -> Option<Self::Setting> {
+        HoldingRegister::resync_set(map(device_type), SLOT_COUNT)
             .into_iter()
             .find(|entry| entry.name == name)
     }
 
-    fn describe(&self, register: Register) -> Self::Setting {
-        HoldingRegister::lookup(register).unwrap_or_else(|| catalogue::placeholder(register))
+    fn describe(&self, device_type: Option<&str>, register: Register) -> Self::Setting {
+        HoldingRegister::lookup(map(device_type), register).unwrap_or_else(|| catalogue::placeholder(register))
     }
 
     fn slot(&self, slot: u16) -> Option<Vec<Self::Setting>> {
@@ -88,8 +88,12 @@ impl Catalogue for Growatt {
         SLOT_COUNT
     }
 
-    fn measurements(&self) -> Vec<Self::Measurement> {
-        catalogue::measurements()
+    fn measurements(&self, device_type: Option<&str>) -> Vec<Self::Measurement> {
+        catalogue::measurements(map(device_type))
+    }
+
+    fn catalogued_types(&self) -> &'static [&'static str] {
+        Product::CATALOGUED
     }
 
     fn power_flows(&self, device_type: Option<&str>) -> PowerFlows {
@@ -108,17 +112,8 @@ impl Catalogue for Growatt {
         })
     }
 
-    fn targeting(&self) -> Option<Targeting> {
-        Some(Targeting {
-            regulating: registers::SMART_SELF_USE,
-            own: registers::TARGET_OUTPUT,
-            labels: registers::WORK_MODE_LABELS_WITH_TARGET,
-            mode_in_effect: registers::WORK_MODE,
-            reading_live: registers::METER_CONNECTED,
-            grid_charging: registers::GRID_POWER_ALLOWED,
-            charge_consent: registers::AC_COUPLE_ENABLED,
-            draw_ceiling: registers::GRID_DRAW_CEILING,
-        })
+    fn targeting(&self, device_type: Option<&str>) -> Option<Targeting> {
+        Some(Product::reported(device_type).targeting())
     }
 
     fn config(&self, register: Register) -> Option<Self::ConfigField> {
@@ -160,14 +155,14 @@ impl Describes for Growatt {
 impl Commands for Growatt {
     type Error = EncodeError;
 
-    fn prepare(&self, device_id: &str, command: &Command) -> Result<Outgoing, Self::Error> {
-        commands::prepare(device_id, command)
+    fn prepare(&self, device_id: &str, device_type: Option<&str>, command: &Command) -> Result<Outgoing, Self::Error> {
+        commands::prepare(device_id, map(device_type), command)
     }
 }
 
 impl Report for Growatt {
-    fn report(&self, frame: &Self::Frame<'_>, to: &mut dyn Sink) {
-        report::report(frame, to);
+    fn report(&self, frame: &Self::Frame<'_>, device_type: Option<&str>, to: &mut dyn Sink) {
+        report::report(frame, map(device_type), to);
     }
 }
 
@@ -276,6 +271,11 @@ impl Enrols for Growatt {
     fn accessory_search_window(&self) -> Duration {
         network::SEARCH_WINDOW
     }
+}
+
+/// The register map of a device reporting `device_type`.
+fn map(device_type: Option<&str>) -> Map {
+    Product::reported(device_type).map()
 }
 
 #[cfg(test)]

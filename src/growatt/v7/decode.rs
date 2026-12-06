@@ -3,7 +3,7 @@
 use snafu::{OptionExt, Snafu, ensure};
 
 use crate::growatt::v7::frame::{Frame, MessageType};
-use crate::growatt::v7::registers::{HoldingRegister, INPUT_REGISTERS, InputRegister, Kind};
+use crate::growatt::v7::registers::{HoldingRegister, INPUT_REGISTERS, InputRegister, Kind, Map};
 use crate::model::{Raw, Reading, Register, Value};
 
 /// Absolute offset of the six-octet timestamp.
@@ -485,7 +485,7 @@ impl FromFrame for SettingsSnapshot {
 
         let mut values = Vec::new();
         for number in start..=end {
-            if HoldingRegister::lookup(Register(number)).is_none() {
+            if HoldingRegister::known(Register(number)).is_none() {
                 continue;
             }
             let index = usize::from(number.saturating_sub(start));
@@ -524,9 +524,9 @@ impl<'a> InputBlock<'a> {
         Self { frame }
     }
 
-    /// Decode a single register, or `None` if it is undocumented or out of range.
-    pub fn get(self, register: Register) -> Option<Reading> {
-        self.read(InputRegister::lookup(register)?)
+    /// Decode a single register as `map` gives it, or `None` if it is undocumented or out of range.
+    pub fn get(self, map: Map, register: Register) -> Option<Reading> {
+        self.read(InputRegister::lookup(map, register)?)
     }
 
     /// Decode a known table entry.
@@ -562,10 +562,10 @@ impl<'a> InputBlock<'a> {
         })
     }
 
-    /// Decode every documented register the frame is long enough to hold.
-    pub fn iter(self) -> impl Iterator<Item = Reading> + use<'a> {
+    /// Decode every register `map` documents that the frame is long enough to hold.
+    pub fn iter(self, map: Map) -> impl Iterator<Item = Reading> + use<'a> {
         let block = self;
-        INPUT_REGISTERS.iter().filter_map(move |entry| block.read(entry))
+        InputRegister::entries(map).filter_map(move |entry| block.read(entry))
     }
 
     /// Check that the device's serial holds printable ASCII.
@@ -603,14 +603,27 @@ impl<'a> InputBlock<'a> {
 }
 
 impl FromFrame for Telemetry {
-    /// Decode a `0x04` telemetry frame, or the `0x50` replay of one.
+    /// Decode a telemetry frame as the NEXA's map reads it — the default, for a caller that does not know
+    /// the device's map. [`Telemetry::decode`] takes it.
+    fn from_frame(frame: &Frame) -> Result<Self, DecodeError> {
+        Self::decode(frame, Map::default())
+    }
+}
+
+impl Telemetry {
+    /// Decode a `0x04` telemetry frame, or the `0x50` replay of one, as `map` reads it.
     ///
     /// Both carry the same record; `0x50` differs only in being a sample taken earlier and held in the
     /// device's archive. The timestamp is what tells them apart, and a caller that merges a `0x50` into
     /// current state will publish stale values after every reconnect.
     ///
     /// Unknown registers are decoded and included; whether to present them is the caller's decision.
-    fn from_frame(frame: &Frame) -> Result<Self, DecodeError> {
+    ///
+    /// # Errors
+    ///
+    /// As [`FromFrame::from_frame`]: a frame of another type, a truncated header, or a serial that is not
+    /// printable ASCII.
+    pub fn decode(frame: &Frame, map: Map) -> Result<Self, DecodeError> {
         let actual = frame.message_type();
         ensure!(
             matches!(actual, MessageType::Telemetry | MessageType::BufferedTelemetry),
@@ -660,7 +673,7 @@ impl FromFrame for Telemetry {
             device_id: frame.device_id().to_owned(),
             timestamp,
             record_marker,
-            readings: block.iter().collect(),
+            readings: block.iter(map).collect(),
         })
     }
 }

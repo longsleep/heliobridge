@@ -481,7 +481,7 @@ mod tests {
     /// One entity from the default catalogue, by key.
     fn entity(key: &str) -> Entity {
         Catalogue::default()
-            .entities(&Growatt)
+            .entities(&Growatt, None)
             .into_iter()
             .find(|entity| entity.key == key)
             .unwrap_or_else(|| panic!("no entity {key}"))
@@ -578,7 +578,7 @@ mod tests {
                     confidence: "observed",
                 }],
             },
-            &crate::homeassistant::state::Fields::of(&Catalogue::default().entities(&Growatt)),
+            &crate::homeassistant::state::Fields::of(&Catalogue::default().entities(&Growatt, None)),
             None,
             crate::driver::catalogue::PowerFlows::default(),
         );
@@ -716,7 +716,7 @@ mod tests {
         // Everything else reads a field out of the shared settings object and tolerates one that has not
         // arrived. A `text` entity validates its value instead of ignoring an empty one, so it must not be
         // pointed at an object that is partial while a resync runs.
-        let catalogue = Catalogue::default().entities(&Growatt);
+        let catalogue = Catalogue::default().entities(&Growatt, None);
         let slot_time = catalogue
             .iter()
             .find(|entity| entity.key == "slot1_start_time")
@@ -742,7 +742,7 @@ mod tests {
     fn every_entity_produces_a_message_home_assistant_can_read() {
         // The whole catalogue, so a register added to the map cannot produce an entity that fails to
         // announce itself.
-        for entity in Catalogue::default().entities(&Growatt) {
+        for entity in Catalogue::default().entities(&Growatt, None) {
             let config = payload(&entity);
             let object = config.as_object().expect("an object");
             assert!(object.contains_key("unique_id"), "{}", entity.key);
@@ -781,7 +781,7 @@ mod tests {
             slots: 9,
             ..Catalogue::default()
         }
-        .entities(&Growatt);
+        .entities(&Growatt, None);
         let mut seen: Vec<&str> = entities.iter().map(|entity| entity.key).collect();
         let total = seen.len();
         seen.sort_unstable();
@@ -800,7 +800,7 @@ mod tests {
             },
             ..Catalogue::default()
         })
-        .entities(&Growatt)
+        .entities(&Growatt, None)
         {
             let config = payload(&entity);
             assert!(
@@ -831,7 +831,7 @@ mod tests {
 
     #[test]
     fn a_read_only_switch_reads_on_or_off_and_a_choice_reads_its_label() {
-        let writable = Catalogue::default().entities(&Growatt);
+        let writable = Catalogue::default().entities(&Growatt, None);
         let read_only = (Catalogue {
             permitted: Permitted {
                 writes: false,
@@ -839,7 +839,7 @@ mod tests {
             },
             ..Catalogue::default()
         })
-        .entities(&Growatt);
+        .entities(&Growatt, None);
         let find = |entities: &[Entity], key: &str| {
             entities
                 .iter()
@@ -877,7 +877,7 @@ mod tests {
             },
             ..Catalogue::default()
         };
-        let entities = catalogue.entities(&Growatt);
+        let entities = catalogue.entities(&Growatt, None);
 
         let power_plus = entities
             .iter()

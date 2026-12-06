@@ -135,7 +135,7 @@ mod tests {
         // If it ever gains an entry in the holding map it becomes writable as a value, which is the one
         // thing this must not be. The absence is load-bearing, so it is asserted rather than assumed.
         assert!(
-            HoldingRegister::lookup(PAIR_REGISTER).is_none(),
+            HoldingRegister::known(PAIR_REGISTER).is_none(),
             "register {PAIR_REGISTER} must not be a writable setting: it holds nothing"
         );
     }

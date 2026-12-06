@@ -149,13 +149,13 @@ pub trait Commands: Wire {
     /// Why a command cannot be sent.
     type Error: core::error::Error + Send + Sync + 'static;
 
-    /// Prepare `command` for `device_id`.
+    /// Prepare `command` for `device_id`, a device reporting `device_type`.
     ///
     /// # Errors
     ///
-    /// [`Self::Error`] if the driver will not express it: an unwritable register, a value out of range, an
-    /// action this protocol has no way to ask for.
-    fn prepare(&self, device_id: &str, command: &Command) -> Result<Outgoing, Self::Error>;
+    /// [`Self::Error`] if the driver will not express it for that device: an unwritable register, a value out
+    /// of range, an action this protocol has no way to ask for.
+    fn prepare(&self, device_id: &str, device_type: Option<&str>, command: &Command) -> Result<Outgoing, Self::Error>;
 }
 
 /// A driver that cannot express commands at all.

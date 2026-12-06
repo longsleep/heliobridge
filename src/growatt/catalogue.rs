@@ -11,7 +11,7 @@ use crate::driver::catalogue::{
 };
 use crate::growatt::v7::encode::WritableConfig;
 use crate::growatt::v7::registers::{
-    CONFIG_REGISTERS, ConfigRegister, Domain, HoldingRegister, INPUT_REGISTERS, InputRegister, Kind, Role,
+    CONFIG_REGISTERS, ConfigRegister, Domain, HoldingRegister, InputRegister, Kind, Map, Role,
 };
 use crate::model::{Confidence, Raw, Register, Scaling, Unit, Value};
 
@@ -177,12 +177,12 @@ pub fn placeholder(register: Register) -> HoldingRegister {
     )
 }
 
-/// Every reading the map documents.
+/// Every reading a map documents.
 ///
 /// Copies rather than references: an entry is a handful of words, the map is read once per announcement,
 /// and a `'static` reference would make the seam's associated type a reference type for no gain.
-pub fn measurements() -> Vec<InputRegister> {
-    INPUT_REGISTERS.to_vec()
+pub fn measurements(map: Map) -> Vec<InputRegister> {
+    InputRegister::entries(map).copied().collect()
 }
 
 /// Every configuration register the map documents.
@@ -266,7 +266,8 @@ pub const NEXA_FLOWS: PowerFlows = PowerFlows {
 ///
 /// Its two strings are measured as on the NEXA. It carries neither a pack voltage nor a battery current —
 /// registers 112 and 118 read zero — so register 11, which on the NOAH is mostly the BMS's own reading,
-/// stands. It has no AC output at all.
+/// stands. It has no AC output at all: its output is DC to a micro-inverter, register 2 reports it directly,
+/// and there is nothing to displace that with.
 pub const NOAH_FLOWS: PowerFlows = PowerFlows {
     pv: Some(pv(NOAH_STRINGS)),
     battery: None,

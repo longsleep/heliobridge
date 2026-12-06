@@ -1055,21 +1055,21 @@ impl Default for Catalogue {
 }
 
 impl Catalogue {
-    /// Every entity this device should have, in a stable order.
+    /// Every entity a device reporting `device_type` should have, in a stable order.
     ///
     /// The settings are exactly the resync set — the same registers the session reads back on connect — so
     /// every published setting entity has a value behind it rather than sitting unavailable forever.
-    pub fn entities<D: Registers>(self, driver: &D) -> Vec<Entity> {
-        let measurements = driver.measurements();
+    pub fn entities<D: Registers>(self, driver: &D, device_type: Option<&str>) -> Vec<Entity> {
+        let measurements = driver.measurements(device_type);
         let reported: HashSet<&'static str> = measurements.iter().map(Measurement::name).collect();
-        let targeting = driver.targeting();
+        let targeting = driver.targeting(device_type);
         let modes: HashSet<&'static str> = (1..=self.slots)
             .filter_map(|slot| driver.slot_fields(slot))
             .map(|fields| fields.mode)
             .collect();
 
         let settings: Vec<Entity> = driver
-            .settings(self.slots)
+            .settings(device_type, self.slots)
             .into_iter()
             .map(|register| {
                 let mut entity = Entity::for_setting(&register);
@@ -1128,7 +1128,7 @@ impl Catalogue {
             .chain(reported)
             .chain(self.measures_loss().then(Entity::conversion_loss))
             .chain(settings)
-            .chain(self.output_targets(driver))
+            .chain(self.output_targets(driver, device_type))
             .chain([Entity::connected(), Entity::last_update(), Entity::bridge_version()])
             .chain([Entity::wifi_signal(), Entity::data_interval(), Entity::serial_number()])
             .chain([Entity::firmware_version()])
@@ -1155,13 +1155,13 @@ impl Catalogue {
     ///
     /// Write-only on the Home Assistant side for the same reason as the meter controls: with writes refused,
     /// nothing can choose the mode from here, so there is nothing for these to show.
-    fn output_targets<D: Registers>(self, driver: &D) -> Vec<Entity> {
-        let Some(targeting) = driver.targeting().filter(|_| self.permitted.writes) else {
+    fn output_targets<D: Registers>(self, driver: &D, device_type: Option<&str>) -> Vec<Entity> {
+        let Some(targeting) = driver.targeting(device_type).filter(|_| self.permitted.writes) else {
             return Vec::new();
         };
         let targets = (1..=self.slots).filter_map(|slot| {
             let fields = driver.slot_fields(slot)?;
-            let (min, max) = match driver.setting_named(fields.power)?.shape() {
+            let (min, max) = match driver.setting_named(device_type, fields.power)?.shape() {
                 Control::Number { max, .. } => target::target_bounds(targeting, max),
                 _ => return None,
             };
@@ -1245,30 +1245,34 @@ impl Catalogue {
     /// That form was a `sensor`, and is a `binary_sensor` now, so its retained discovery message sits on a
     /// topic nothing produces any more. Home Assistant never added those sensors — they carried
     /// `entity_category: config`, which it refuses on a sensor — but it re-reads the retained message and
-    /// logs the refusal on every start until something empties it. Derived from the register map rather
+    /// logs the refusal on every start until something empties it. Derived from the register maps rather
     /// than listed, because every schedule slot has a switch of its own.
     pub fn retired<D: Registers>(driver: &D) -> Vec<(Component, &'static str)> {
-        let switches = driver
-            .settings(driver.slots())
-            .into_iter()
-            .filter(|setting| setting.shape() == Control::Switch)
-            .map(|setting| (Component::Sensor, setting.name()));
-        Self::RETIRED.iter().copied().chain(switches).collect()
+        let mut out: Vec<(Component, &'static str)> = Self::RETIRED.to_vec();
+        for device_type in Self::types(driver) {
+            for setting in driver.settings(device_type, driver.slots()) {
+                let entry = (Component::Sensor, setting.name());
+                if setting.shape() == Control::Switch && !out.contains(&entry) {
+                    out.push(entry);
+                }
+            }
+        }
+        out
     }
 
     /// Every entity any configuration of this device could produce.
     ///
     /// What a reconciliation has to compare against when there is no record of what was announced before —
     /// after a restart, where the broker may still hold retained discovery from a run configured
-    /// differently. Both forms of every setting are included: refusing writes changes an entity's
-    /// *component*, and therefore its discovery topic, so a `switch` that became a `binary_sensor` leaves a
-    /// retained message behind under its old name.
+    /// differently, or from a release that gave every product the NEXA's entities. Every product's catalogue
+    /// is included, and both forms of every setting: refusing writes changes an entity's *component*, and
+    /// therefore its discovery topic, so a `switch` that became a `binary_sensor` leaves a retained message
+    /// behind under its old name.
     ///
-    /// **The entities a measured flow adds are left out**, deliberately. The first announcement of a session
-    /// comes before the identity report, so before the product — and therefore its flows — is known.
-    /// Reconciling it against them would withdraw them, which removes them from Home Assistant along with
-    /// anyone's choice to enable one, only for the announcement five seconds later to recreate them. A
-    /// device does not change product, so there is nothing for this sweep to clean up.
+    /// **The entities a measured flow adds are left out**, deliberately. A reconciliation that withdrew them
+    /// before the device had said which product it is would remove them from Home Assistant along with
+    /// anyone's choice to enable one, only for the announcement a moment later to recreate them. A device
+    /// does not change product, so there is nothing for this sweep to clean up.
     pub fn everything<D: Registers>(driver: &D) -> Vec<Entity> {
         let widest = Self {
             slots: driver.slots(),
@@ -1276,20 +1280,37 @@ impl Catalogue {
             packs: BATTERY_PACKS,
             flows: PowerFlows::default(),
         };
-        // Two passes cover every component a setting can be published as: with writes refused, each control
-        // becomes a reading, and that includes the one setting whose reachability is configurable on its own.
-        let mut all = widest.entities(driver);
-        all.extend(
-            Self {
-                permitted: Permitted {
-                    writes: false,
-                    ..widest.permitted
-                },
-                ..widest
+        let narrowest = Self {
+            permitted: Permitted {
+                writes: false,
+                ..widest.permitted
+            },
+            ..widest
+        };
+        // Two passes per product cover every component a setting can be published as: with writes refused,
+        // each control becomes a reading, and that includes the one setting whose reachability is configurable
+        // on its own.
+        let mut all: Vec<Entity> = Vec::new();
+        for device_type in Self::types(driver) {
+            for entity in widest
+                .entities(driver, device_type)
+                .into_iter()
+                .chain(narrowest.entities(driver, device_type))
+            {
+                if !all
+                    .iter()
+                    .any(|known| known.key == entity.key && known.component == entity.component)
+                {
+                    all.push(entity);
+                }
             }
-            .entities(driver),
-        );
+        }
         all
+    }
+
+    /// Every device type whose catalogue differs, and `None` for one that has not said.
+    fn types<D: Registers>(driver: &D) -> impl Iterator<Item = Option<&'static str>> {
+        core::iter::once(None).chain(driver.catalogued_types().iter().map(|device_type| Some(*device_type)))
     }
 
     /// Whether a reading belongs in this catalogue at all.
@@ -1556,7 +1577,7 @@ mod tests {
     use crate::driver::catalogue::Catalogue as _;
     use crate::growatt::driver::Growatt;
     use crate::growatt::v7::registers::{
-        Availability, ConfigRegister, HOLDING_REGISTERS, HoldingRegister, INPUT_REGISTERS, InputRegister, Kind,
+        Availability, ConfigRegister, HOLDING_REGISTERS, HoldingRegister, INPUT_REGISTERS, InputRegister, Kind, Map,
     };
     use crate::model::Register;
 
@@ -1620,7 +1641,45 @@ mod tests {
             flows: Growatt.power_flows(Some(device_type)),
             ..Catalogue::default()
         }
-        .entities(&Growatt)
+        .entities(&Growatt, Some(device_type))
+    }
+
+    #[test]
+    fn a_noah_is_offered_its_own_entities_and_none_of_the_nexas() {
+        let noah = identified("61");
+        let keys: Vec<&str> = noah.iter().map(|entity| entity.key).collect();
+        for present in [
+            "output_power",
+            "output_voltage",
+            "default_output_power",
+            "battery_soc_total",
+        ] {
+            assert!(keys.contains(&present), "a NOAH has {present}");
+        }
+        // An AC side, a fault word that is its output power, and settings it does not serve: each would be an
+        // entity reading nonsense or never reading at all.
+        for absent in [
+            "ac_power",
+            "internal_faults",
+            "off_grid_voltage",
+            "off_grid_mode",
+            "power_plus",
+        ] {
+            assert!(!keys.contains(&absent), "a NOAH has no {absent}");
+        }
+        let power = noah
+            .iter()
+            .find(|entity| entity.key == "default_output_power")
+            .expect("offered");
+        assert!(
+            matches!(power.shape, Shape::Numeric(super::Bounds { max: 800, .. })),
+            "{:?}",
+            power.shape
+        );
+
+        // A device reporting nothing, or a product without a map of its own, keeps the NEXA's.
+        let unknown: Vec<&str> = identified("83").iter().map(|entity| entity.key).collect();
+        assert!(unknown.contains(&"off_grid_mode") && !unknown.contains(&"output_power"));
     }
 
     #[test]
@@ -1685,7 +1744,7 @@ mod tests {
             packs: 3,
             ..Catalogue::default()
         }
-        .entities(&Growatt);
+        .entities(&Growatt, None);
         let entity = |key: &str| three.iter().find(|entity| entity.key == key);
 
         for pack in ["battery1", "battery2", "battery3"] {
@@ -1713,7 +1772,7 @@ mod tests {
             packs: 3,
             ..Catalogue::default()
         }
-        .entities(&Growatt);
+        .entities(&Growatt, None);
         let entity = |key: &str| three.iter().find(|entity| entity.key == key);
 
         for (key, name) in [
@@ -1854,7 +1913,7 @@ mod tests {
         // entities would share a unique_id, which Home Assistant resolves by dropping one without saying
         // so — and the telemetry copy is the fresher source, since the settings cache learns of a change
         // made elsewhere only when the next hourly snapshot arrives.
-        let entities = Catalogue::default().entities(&Growatt);
+        let entities = Catalogue::default().entities(&Growatt, None);
         for key in ["charge_limit_upper", "charge_limit_lower"] {
             let matching: Vec<&Entity> = entities.iter().filter(|entity| entity.key == key).collect();
             assert_eq!(matching.len(), 1, "{key} appears {} times", matching.len());
@@ -1877,7 +1936,7 @@ mod tests {
                 slots,
                 ..Catalogue::default()
             }
-            .entities(&Growatt);
+            .entities(&Growatt, None);
             let mut keys: Vec<&str> = entities.iter().map(|entity| entity.key).collect();
             let total = keys.len();
             keys.sort_unstable();
@@ -1888,7 +1947,7 @@ mod tests {
 
     #[test]
     fn a_settings_entity_reads_the_settings_topic_unless_telemetry_carries_it() {
-        let entities = Catalogue::default().entities(&Growatt);
+        let entities = Catalogue::default().entities(&Growatt, None);
         let source = |key: &str| {
             entities
                 .iter()
@@ -2211,6 +2270,6 @@ mod tests {
                 assert!(!entity.is_writable(), "{} should be read-only", register.name);
             }
         }
-        let _ = InputRegister::lookup(Register(5)).expect("ac_power exists");
+        let _ = InputRegister::lookup(Map::Nexa, Register(5)).expect("ac_power exists");
     }
 }

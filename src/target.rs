@@ -325,9 +325,16 @@ impl Targets {
         })
     }
 
-    /// What a write to `key` means for `target_output`.
-    pub fn claim<D: Catalogue>(&self, driver: &D, device: &str, key: &str, value: &Value) -> Claim {
-        let Some(targeting) = driver.targeting() else {
+    /// What a write to `key` means for `target_output`, on a device reporting `device_type`.
+    pub fn claim<D: Catalogue>(
+        &self,
+        driver: &D,
+        device_type: Option<&str>,
+        device: &str,
+        key: &str,
+        value: &Value,
+    ) -> Claim {
+        let Some(targeting) = driver.targeting(device_type) else {
             return Claim::Pass;
         };
         let record = self.slots(device);
@@ -367,7 +374,7 @@ impl Targets {
                         fields.mode
                     ));
                 }
-                let (min, max) = bounds(driver, targeting, fields.power);
+                let (min, max) = bounds(driver, device_type, targeting, fields.power);
                 let watts = value
                     .as_i64()
                     .and_then(|watts| i32::try_from(watts).ok())
@@ -398,14 +405,15 @@ impl Targets {
         slot: u16,
     ) -> Result<Outcome, TargetError> {
         let refused = |reason: String| TargetError::Refused { reason };
+        let device_type = session.device_type();
         let targeting = driver
-            .targeting()
+            .targeting(device_type.as_deref())
             .ok_or_else(|| refused(format!("this device has no {MODE}")))?;
         let fields = driver
             .slot_fields(slot)
             .ok_or_else(|| refused(format!("this device has no slot {slot}")))?;
         let mode = driver
-            .setting_named(fields.mode)
+            .setting_named(device_type.as_deref(), fields.mode)
             .ok_or_else(|| refused(format!("this device has no {}", fields.mode)))?;
 
         let power = raw(&session.settings.borrow(), fields.power);
@@ -480,9 +488,15 @@ impl Targets {
     ///
     /// Only where the device holds the mode that regulates from the reading. A slot recorded here whose mode
     /// has changed on the device shows what the device holds, which is what it is about to be forgotten for.
-    pub fn overlay<D: Catalogue>(&self, driver: &D, device: &str, views: &[SettingView]) -> Vec<SettingView> {
+    pub fn overlay<D: Catalogue>(
+        &self,
+        driver: &D,
+        device_type: Option<&str>,
+        device: &str,
+        views: &[SettingView],
+    ) -> Vec<SettingView> {
         let mut out = views.to_vec();
-        let Some(targeting) = driver.targeting() else {
+        let Some(targeting) = driver.targeting(device_type) else {
             return out;
         };
         for slot in self.slots(device).slots.keys() {
@@ -648,12 +662,16 @@ fn admission<D: Catalogue + Enrols>(
     Ok(may_draw)
 }
 
-/// Whether a negative target may draw from the grid: only with grid charging and AC coupling both on.
-/// Otherwise it is held at zero, and a positive target is followed whatever the two say.
+/// Whether a negative target may draw from the grid: only with grid charging and AC coupling both on, and
+/// never on a product that cannot charge from the grid. Otherwise it is held at zero, and a positive target
+/// is followed whatever the two say.
 fn draw_permitted(targeting: Targeting, settings: &[SettingView]) -> Result<bool, (State, String)> {
+    let (Some(grid), Some(consent)) = (targeting.grid_charging, targeting.charge_consent) else {
+        return Ok(false);
+    };
     let unread = |name: &str| (State::Waiting, format!("{name} has not been read back yet"));
-    let grid = raw(settings, targeting.grid_charging).ok_or_else(|| unread(targeting.grid_charging))?;
-    let consent = raw(settings, targeting.charge_consent).ok_or_else(|| unread(targeting.charge_consent))?;
+    let grid = raw(settings, grid).ok_or_else(|| unread(grid))?;
+    let consent = raw(settings, consent).ok_or_else(|| unread(consent))?;
     Ok(grid != 0 && consent != 0)
 }
 
@@ -681,8 +699,8 @@ fn enrolled<D: Catalogue + Enrols>(driver: &D, report: Option<&IdentityView>) ->
 
 /// The targets a slot takes: down to the device's grid draw ceiling as a draw, and up to the most its own
 /// output power may be set to.
-fn bounds<D: Catalogue>(driver: &D, targeting: Targeting, power: &str) -> (i32, i32) {
-    let most = match driver.setting_named(power).map(|setting| setting.shape()) {
+fn bounds<D: Catalogue>(driver: &D, device_type: Option<&str>, targeting: Targeting, power: &str) -> (i32, i32) {
+    let most = match driver.setting_named(device_type, power).map(|setting| setting.shape()) {
         Some(Shape::Number { max, .. }) => max,
         _ => u16::MAX,
     };
@@ -836,7 +854,7 @@ impl<D: Catalogue + Enrols> Follower<D> {
 
     /// The device's mode wins: a recorded slot the device no longer holds in smart self-use is forgotten.
     fn settings_changed(&mut self) {
-        let Some(targeting) = self.driver.targeting() else {
+        let Some(targeting) = self.driver.targeting(self.session.device_type().as_deref()) else {
             return;
         };
         let record = self.targets.slots(&self.device);
@@ -900,7 +918,7 @@ impl<D: Catalogue + Enrols> Follower<D> {
             self.report(State::Off, None);
             return;
         }
-        let Some(targeting) = self.driver.targeting() else {
+        let Some(targeting) = self.driver.targeting(self.session.device_type().as_deref()) else {
             return;
         };
 
@@ -1000,8 +1018,8 @@ impl<D: Catalogue + Enrols> Follower<D> {
             )));
         }
         let output = self
-            .output(view)
-            .ok_or_else(|| Idle::waiting("the device's AC output is not measured yet"))?;
+            .output(view, targeting)
+            .ok_or_else(|| Idle::waiting("the device's output is not measured yet"))?;
         Ok(Steer {
             slot,
             wanted: known.target,
@@ -1023,26 +1041,24 @@ impl<D: Catalogue + Enrols> Follower<D> {
         })
     }
 
-    /// The AC output the frame measured, positive while delivering.
-    fn output(&self, view: &TelemetryView) -> Option<f64> {
-        let device_type = self.session.identity.borrow().as_ref().and_then(|identity| {
-            identity
-                .entries
-                .iter()
-                .find(|entry| entry.name.as_deref() == Some("device_type"))
-                .map(|entry| entry.value.clone())
-        });
+    /// The output the frame measured, positive while delivering.
+    ///
+    /// From the power flows where the product measures one, and otherwise from the reading that is the output
+    /// itself — the NOAH's register 2.
+    fn output(&self, view: &TelemetryView, targeting: Targeting) -> Option<f64> {
         // Before the identity report the product, and so which readings measure the output, is unknown.
-        device_type.as_ref()?;
-        let flows = self.driver.power_flows(device_type.as_deref());
-        flows
-            .measure(|name| {
-                view.readings
-                    .iter()
-                    .find(|reading| reading.name == name)
-                    .and_then(|reading| reading.value.parse().ok())
-            })
+        let device_type = self.session.device_type()?;
+        let value = |name: &str| {
+            view.readings
+                .iter()
+                .find(|reading| reading.name == name)
+                .and_then(|reading| reading.value.parse().ok())
+        };
+        self.driver
+            .power_flows(Some(&device_type))
+            .measure(value)
             .ac_output
+            .or_else(|| targeting.output.and_then(value))
     }
 
     /// Supply a reading.
@@ -1119,24 +1135,30 @@ mod tests {
         let targets = Targets::new(None, 2);
         let driver = Growatt;
         let mode = Value::from(MODE);
-        assert_eq!(targets.claim(&driver, "d", "slot1_work_mode", &mode), Claim::Engage(1));
+        assert_eq!(
+            targets.claim(&driver, None, "d", "slot1_work_mode", &mode),
+            Claim::Engage(1)
+        );
         assert!(matches!(
-            targets.claim(&driver, "d", "slot3_work_mode", &mode),
+            targets.claim(&driver, None, "d", "slot3_work_mode", &mode),
             Claim::Refuse(_)
         ));
         assert_eq!(
-            targets.claim(&driver, "d", "slot1_work_mode", &Value::from("load_first")),
+            targets.claim(&driver, None, "d", "slot1_work_mode", &Value::from("load_first")),
             Claim::Pass
         );
 
         engaged(&targets, "d", 1, 300);
-        assert_eq!(targets.claim(&driver, "d", "slot1_work_mode", &mode), Claim::Already(1));
         assert_eq!(
-            targets.claim(&driver, "d", "slot1_work_mode", &Value::from("load_first")),
+            targets.claim(&driver, None, "d", "slot1_work_mode", &mode),
+            Claim::Already(1)
+        );
+        assert_eq!(
+            targets.claim(&driver, None, "d", "slot1_work_mode", &Value::from("load_first")),
             Claim::Release(1)
         );
         assert_eq!(
-            targets.claim(&driver, "d", "slot1_work_mode", &Value::from(2)),
+            targets.claim(&driver, None, "d", "slot1_work_mode", &Value::from(2)),
             Claim::Release(1)
         );
     }
@@ -1146,31 +1168,31 @@ mod tests {
         let targets = Targets::new(None, 1);
         let driver = Growatt;
         assert!(matches!(
-            targets.claim(&driver, "d", "slot1_output_target", &Value::from(300)),
+            targets.claim(&driver, None, "d", "slot1_output_target", &Value::from(300)),
             Claim::Refuse(_)
         ));
         assert_eq!(
-            targets.claim(&driver, "d", "slot1_output_power", &Value::from(300)),
+            targets.claim(&driver, None, "d", "slot1_output_power", &Value::from(300)),
             Claim::Pass
         );
         assert!(targets.meter_in_use("d").is_none());
 
         engaged(&targets, "d", 1, 110);
         assert_eq!(
-            targets.claim(&driver, "d", "slot1_output_target", &Value::from(300)),
+            targets.claim(&driver, None, "d", "slot1_output_target", &Value::from(300)),
             Claim::Target(1, 300)
         );
         assert!(matches!(
-            targets.claim(&driver, "d", "slot1_output_target", &Value::from(5000)),
+            targets.claim(&driver, None, "d", "slot1_output_target", &Value::from(5000)),
             Claim::Refuse(_)
         ));
         assert!(matches!(
-            targets.claim(&driver, "d", "slot1_output_power", &Value::from(300)),
+            targets.claim(&driver, None, "d", "slot1_output_power", &Value::from(300)),
             Claim::Refuse(_)
         ));
         assert!(targets.meter_in_use("d").is_some());
         assert_eq!(
-            targets.claim(&driver, "other", "slot1_output_power", &Value::from(300)),
+            targets.claim(&driver, None, "other", "slot1_output_power", &Value::from(300)),
             Claim::Pass
         );
     }
@@ -1188,11 +1210,11 @@ mod tests {
         };
         engaged(&targets, "d", 1, 250);
 
-        let shown = targets.overlay(&driver, "d", &[view(2, "smart_self_use")]);
+        let shown = targets.overlay(&driver, None, "d", &[view(2, "smart_self_use")]);
         assert_eq!(shown[0].value, MODE);
         assert_eq!(shown[0].raw, 3);
         // What the device holds otherwise, since that is what the slot is about to be forgotten for.
-        let shown = targets.overlay(&driver, "d", &[view(0, "load_first")]);
+        let shown = targets.overlay(&driver, None, "d", &[view(0, "load_first")]);
         assert_eq!(shown[0].value, "load_first");
 
         let targets_view = targets.target_views("d");
@@ -1228,7 +1250,7 @@ mod tests {
 
     #[test]
     fn the_labels_put_the_mode_where_the_driver_says() {
-        let targeting = Growatt.targeting().unwrap();
+        let targeting = Growatt.targeting(None).unwrap();
         assert_eq!(targeting.labels.get(usize::from(targeting.own)), Some(&MODE));
         for state in [
             State::Off,
@@ -1248,15 +1270,15 @@ mod tests {
         let driver = Growatt;
         engaged(&targets, "d", 1, 110);
         assert_eq!(
-            targets.claim(&driver, "d", "slot1_output_target", &Value::from(-300)),
+            targets.claim(&driver, None, "d", "slot1_output_target", &Value::from(-300)),
             Claim::Target(1, -300)
         );
         assert_eq!(
-            targets.claim(&driver, "d", "slot1_output_target", &Value::from(-700)),
+            targets.claim(&driver, None, "d", "slot1_output_target", &Value::from(-700)),
             Claim::Target(1, -700)
         );
         assert!(matches!(
-            targets.claim(&driver, "d", "slot1_output_target", &Value::from(-701)),
+            targets.claim(&driver, None, "d", "slot1_output_target", &Value::from(-701)),
             Claim::Refuse(_)
         ));
         targets.set_target("d", 1, -300);
@@ -1266,10 +1288,34 @@ mod tests {
     }
 
     #[test]
+    fn a_noah_is_steered_on_its_dc_output_and_never_asked_to_draw() {
+        // No AC side to charge from, so a negative target is no target at all; and no AC output register,
+        // so the loop reads what the NOAH delivers from register 2.
+        let noah = Some("61");
+        let targeting = Growatt.targeting(noah).expect("a NOAH can be steered");
+        assert_eq!(targeting.draw_ceiling, 0);
+        assert_eq!(targeting.output, Some("output_power"));
+        assert_eq!(draw_permitted(targeting, &[]), Ok(false));
+
+        let targets = Targets::new(None, 1);
+        engaged(&targets, "d", 1, 110);
+        assert_eq!(
+            targets.claim(&Growatt, noah, "d", "slot1_output_target", &Value::from(300)),
+            Claim::Target(1, 300)
+        );
+        assert!(matches!(
+            targets.claim(&Growatt, noah, "d", "slot1_output_target", &Value::from(-1)),
+            Claim::Refuse(_)
+        ));
+    }
+
+    #[test]
     fn a_draw_needs_grid_charging_and_ac_coupling_both() {
-        let targeting = Growatt.targeting().unwrap();
-        let settings = |grid: u16, consent: u16| {
-            [(targeting.grid_charging, grid), (targeting.charge_consent, consent)].map(|(name, raw)| SettingView {
+        let targeting = Growatt.targeting(None).unwrap();
+        let grid = targeting.grid_charging.expect("a NEXA charges from the grid");
+        let consent = targeting.charge_consent.expect("and asks for consent");
+        let settings = |grid_raw: u16, consent_raw: u16| {
+            [(grid, grid_raw), (consent, consent_raw)].map(|(name, raw)| SettingView {
                 register: 0,
                 name,
                 raw,

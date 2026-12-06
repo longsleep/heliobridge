@@ -217,10 +217,11 @@ pub trait Sink {
 
 /// Reading a driver's own frames aloud.
 pub trait Report: Wire {
-    /// Tell `to` what this frame says.
+    /// Tell `to` what this frame, from a device reporting `device_type`, says.
     ///
     /// Exactly one method of the sink is called for a frame the driver understands, and
     /// [`Sink::undecoded`] or [`Sink::unreadable`] for one it does not. Nothing is called twice, so a
-    /// server can count what it is told.
-    fn report(&self, frame: &Self::Frame<'_>, to: &mut dyn Sink);
+    /// server can count what it is told. The device type decides how a frame is read where products
+    /// differ; `None` is a device that has not identified itself yet.
+    fn report(&self, frame: &Self::Frame<'_>, device_type: Option<&str>, to: &mut dyn Sink);
 }

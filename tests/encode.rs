@@ -15,6 +15,7 @@
 
 use heliobridge::growatt::v7::encode::{Command, SlotConfig};
 use heliobridge::growatt::v7::frame::{Frame, MessageType};
+use heliobridge::growatt::v7::registers::Map;
 use heliobridge::growatt::v7::{Telemetry, Timestamp};
 use heliobridge::model::Register;
 
@@ -44,7 +45,7 @@ fn assert_matches_vendor(command: &Command, captured: &[u8], what: &str) {
 #[test]
 fn single_register_write_is_byte_identical() {
     // Vendor frame: grid_power_allowed (326) = 1.
-    let command = Command::write(Register(326), 1).expect("326 is writable");
+    let command = Command::write(Map::Nexa, Register(326), 1).expect("326 is writable");
     assert_matches_vendor(&command, WRITE_SINGLE, "write single 326");
     assert_eq!(WRITE_SINGLE.len(), 44);
 }
@@ -52,7 +53,7 @@ fn single_register_write_is_byte_identical() {
 #[test]
 fn range_write_is_byte_identical() {
     // Vendor frame: charge_limit_upper = 100, charge_limit_lower = 5, as one range.
-    let command = Command::write_range(&[(Register(250), 100), (Register(251), 5)]).expect("writable");
+    let command = Command::write_range(Map::Nexa, &[(Register(250), 100), (Register(251), 5)]).expect("writable");
     assert_matches_vendor(&command, WRITE_RANGE, "write range 250..251");
     assert_eq!(WRITE_RANGE.len(), 48);
 }

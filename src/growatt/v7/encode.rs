@@ -23,7 +23,7 @@ use snafu::{OptionExt, ResultExt, Snafu, ensure};
 
 use crate::growatt::v7::decode::Timestamp;
 use crate::growatt::v7::frame::{Frame, FrameError, MessageType};
-use crate::growatt::v7::registers::{self, Domain, HoldingRegister, SLOT_STRIDE};
+use crate::growatt::v7::registers::{self, Domain, HoldingRegister, Map, SLOT_STRIDE};
 use crate::model::{Raw, Register};
 
 /// Register the vendor server writes alongside `default_output_power`, always as zero.
@@ -141,9 +141,9 @@ pub struct WritableRegister {
 }
 
 impl WritableRegister {
-    /// Find a register in the holding map, or `None` if it is not writable.
-    pub fn lookup(register: Register) -> Option<Self> {
-        HoldingRegister::lookup(register).map(|entry| Self { entry })
+    /// Find a register in a map's holding registers, or `None` if that map does not make it writable.
+    pub fn lookup(map: Map, register: Register) -> Option<Self> {
+        HoldingRegister::lookup(map, register).map(|entry| Self { entry })
     }
 
     /// The register number.
@@ -468,9 +468,9 @@ impl WritableConfig {
 }
 
 impl Command {
-    /// Set a setting, in whatever form the vendor uses for it.
+    /// Set a setting, in whatever form the vendor uses for it, on a device answering `map`.
     ///
-    /// The entry point a caller should reach for. Most settings are a single-register write, but
+    /// The entry point a caller should reach for. Most settings are a single-register write, but the NEXA's
     /// `default_output_power` is not: the vendor server always writes it as the `321..322` range, and a bare
     /// single-register write to 322 has never been observed on this hardware. Leaving that choice to the
     /// caller means every caller has to know it, and the one that forgets sends an untested frame to a
@@ -478,25 +478,25 @@ impl Command {
     ///
     /// # Errors
     ///
-    /// [`EncodeError::NotWritable`] if the register is not in the holding map, or
+    /// [`EncodeError::NotWritable`] if the register is not in the map's holding registers, or
     /// [`EncodeError::OutOfRange`] if the value is not accepted.
-    pub fn set(register: Register, value: u16) -> Result<Self, EncodeError> {
-        if register.number() == DEFAULT_OUTPUT_POWER {
+    pub fn set(map: Map, register: Register, value: u16) -> Result<Self, EncodeError> {
+        if map == Map::Nexa && register.number() == DEFAULT_OUTPUT_POWER {
             return Self::set_default_output_power(value);
         }
-        Self::write(register, value)
+        Self::write(map, register, value)
     }
 
-    /// Write a single register.
+    /// Write a single register on a device answering `map`.
     ///
     /// Prefer [`Command::set`], which picks the form the vendor uses for the register in question.
     ///
     /// # Errors
     ///
-    /// [`EncodeError::NotWritable`] if the register is not in the holding map, or
+    /// [`EncodeError::NotWritable`] if the register is not in the map's holding registers, or
     /// [`EncodeError::OutOfRange`] if the value is not accepted.
-    pub fn write(register: Register, value: u16) -> Result<Self, EncodeError> {
-        let target = WritableRegister::lookup(register).context(NotWritableSnafu { register })?;
+    pub fn write(map: Map, register: Register, value: u16) -> Result<Self, EncodeError> {
+        let target = WritableRegister::lookup(map, register).context(NotWritableSnafu { register })?;
         Ok(Self::WriteSingle {
             register: target,
             value: target.validate(value)?,
@@ -509,7 +509,7 @@ impl Command {
     ///
     /// [`EncodeError::EmptyRange`], [`EncodeError::NotConsecutive`], [`EncodeError::NotWritable`] or
     /// [`EncodeError::OutOfRange`].
-    pub fn write_range(pairs: &[(Register, u16)]) -> Result<Self, EncodeError> {
+    pub fn write_range(map: Map, pairs: &[(Register, u16)]) -> Result<Self, EncodeError> {
         let (first, _) = *pairs.first().context(EmptyRangeSnafu)?;
         let mut values = Vec::with_capacity(pairs.len());
         let mut expected = first;
@@ -522,7 +522,7 @@ impl Command {
                     register: *register,
                 }
             );
-            let target = WritableRegister::lookup(*register).context(NotWritableSnafu { register: *register })?;
+            let target = WritableRegister::lookup(map, *register).context(NotWritableSnafu { register: *register })?;
             values.push(target.validate(*value)?);
             expected = Register(register.number().saturating_add(1));
         }
@@ -530,7 +530,7 @@ impl Command {
         Ok(Self::WriteRange { start: first, values })
     }
 
-    /// Set `default_output_power`, as the vendor server does.
+    /// Set the NEXA's `default_output_power`, as the vendor server does.
     ///
     /// Emits the range write covering `321..322`, with the zero the vendor writes to 321. See the
     /// module documentation for why this is a single operation rather than a write to 322.
@@ -544,7 +544,7 @@ impl Command {
     /// [`EncodeError::OutOfRange`] if the wattage is outside what register 322 accepts.
     pub fn set_default_output_power(watts: u16) -> Result<Self, EncodeError> {
         let power = Register(DEFAULT_OUTPUT_POWER);
-        let target = WritableRegister::lookup(power).context(NotWritableSnafu { register: power })?;
+        let target = WritableRegister::lookup(Map::Nexa, power).context(NotWritableSnafu { register: power })?;
         let validated = target.validate(watts)?;
 
         Ok(Self::WriteRange {
@@ -616,7 +616,8 @@ impl Command {
             slot,
             available: registers::SLOT_COUNT,
         })?;
-        Self::write(register, value)
+        // The slots are the same in every map, so any map's entry validates the write.
+        Self::write(Map::default(), register, value)
     }
 
     /// Read one register on demand.
@@ -783,7 +784,7 @@ impl Command {
                     let number = start.number().checked_add(u16::try_from(offset).ok()?)?;
                     let register = Register(number);
                     // Only registers with a documented meaning; the rest have nothing to compare.
-                    HoldingRegister::lookup(register).map(|_| (register, Some(*value)))
+                    HoldingRegister::known(register).map(|_| (register, Some(*value)))
                 })
                 .collect(),
 
@@ -941,6 +942,7 @@ mod tests {
     use super::{Command, EncodeError, SlotConfig, SlotField, WritableConfig, WritableRegister, slot_registers};
     use crate::growatt::v7::decode::Timestamp;
     use crate::growatt::v7::frame::MessageType;
+    use crate::growatt::v7::registers::Map;
     use crate::model::{Raw, Register};
 
     const SERIAL: &str = "0EXAMPLE00000001";
@@ -958,7 +960,7 @@ mod tests {
 
     #[test]
     fn single_write_matches_the_specified_geometry() {
-        let command = Command::write(Register(326), 1).expect("326 is writable");
+        let command = Command::write(Map::Nexa, Register(326), 1).expect("326 is writable");
         let frame = command.to_frame(SERIAL).expect("build");
         let wire = frame.to_wire();
         assert_eq!(wire.len(), 44, "a single-register write is 44 octets");
@@ -972,7 +974,7 @@ mod tests {
         // Length = 36 + 2N.
         for n in 1..=5u16 {
             let pairs: Vec<_> = (0..n).map(|i| (Register(254 + i), 0)).collect();
-            let command = Command::write_range(&pairs).expect("slot registers are writable");
+            let command = Command::write_range(Map::Nexa, &pairs).expect("slot registers are writable");
             let frame = command.to_frame(SERIAL).expect("build");
             assert_eq!(frame.header().length, 36 + 2 * n);
             assert_eq!(frame.wire_len(), 44 + 2 * usize::from(n));
@@ -981,7 +983,7 @@ mod tests {
 
     #[test]
     fn range_write_end_register_is_inclusive() {
-        let command = Command::write_range(&[(Register(250), 100), (Register(251), 5)]).expect("writable");
+        let command = Command::write_range(Map::Nexa, &[(Register(250), 100), (Register(251), 5)]).expect("writable");
         let frame = command.to_frame(SERIAL).expect("build");
         // start 250, end 251, then the two values.
         assert_eq!(frame.body(), [0x00, 0xFA, 0x00, 0xFB, 0x00, 0x64, 0x00, 0x05]);
@@ -1000,9 +1002,9 @@ mod tests {
     fn any_register_may_be_read_but_not_written() {
         // Reading has no side effect, so the allowlist does not apply to it.
         let unknown = Register(321);
-        assert!(WritableRegister::lookup(unknown).is_none());
+        assert!(WritableRegister::lookup(Map::Nexa, unknown).is_none());
         assert!(matches!(
-            Command::write(unknown, 1),
+            Command::write(Map::Nexa, unknown, 1),
             Err(EncodeError::NotWritable { .. })
         ));
         // ...but reading it is fine and needs no permission.
@@ -1018,7 +1020,7 @@ mod tests {
         for register in [321, 341, 999] {
             assert!(
                 matches!(
-                    Command::write(Register(register), 0),
+                    Command::write(Map::Nexa, Register(register), 0),
                     Err(EncodeError::NotWritable { .. })
                 ),
                 "register {register} must not be writable"
@@ -1039,13 +1041,13 @@ mod tests {
     fn set_picks_the_form_the_vendor_uses() {
         // Every setting but one is a single-register write.
         assert!(matches!(
-            Command::set(Register(326), 1).expect("writable"),
+            Command::set(Map::Nexa, Register(326), 1).expect("writable"),
             Command::WriteSingle { .. }
         ));
 
         // `default_output_power` is the exception: the range write the vendor sends, not a bare write to
         // 322 that nothing has been observed to accept.
-        match Command::set(Register(322), 1000).expect("writable") {
+        match Command::set(Map::Nexa, Register(322), 1000).expect("writable") {
             Command::WriteRange { start, values } => {
                 assert_eq!(start, Register(321));
                 assert_eq!(values.first().copied().map(Raw::get), Some(0));
@@ -1055,7 +1057,7 @@ mod tests {
         }
 
         // And it verifies 322 — not 321, which has no meaning to compare against.
-        let verify = Command::set(Register(322), 1000)
+        let verify = Command::set(Map::Nexa, Register(322), 1000)
             .expect("writable")
             .registers_to_verify();
         assert_eq!(verify, vec![(Register(322), Some(Raw(1000)))]);
@@ -1065,7 +1067,9 @@ mod tests {
     fn toggling_power_plus_also_verifies_the_power_it_gates() {
         // Clearing the flag drops a stored 1000 W to 800 W with no write to 322, so a verification that
         // covered only what was written would leave a cached value wrong.
-        let verify = Command::set(Register(325), 0).expect("writable").registers_to_verify();
+        let verify = Command::set(Map::Nexa, Register(325), 0)
+            .expect("writable")
+            .registers_to_verify();
         assert_eq!(
             verify,
             vec![(Register(325), Some(Raw(0))), (Register(322), None)],
@@ -1075,27 +1079,57 @@ mod tests {
 
     #[test]
     fn out_of_range_values_are_refused_with_the_field_named() {
-        let err = Command::write(Register(250), 5).expect_err("upper limit starts at 70");
+        let err = Command::write(Map::Nexa, Register(250), 5).expect_err("upper limit starts at 70");
         let text = err.to_string();
         assert!(text.contains("charge_limit_upper"), "{text}");
         assert!(text.contains("70..=100"), "{text}");
 
         assert!(matches!(
-            Command::write(Register(324), 101),
+            Command::write(Map::Nexa, Register(324), 101),
             Err(EncodeError::OutOfRange { .. })
         ));
         assert!(matches!(
-            Command::write(Register(326), 2),
+            Command::write(Map::Nexa, Register(326), 2),
             Err(EncodeError::OutOfRange { .. })
         ));
     }
 
     #[test]
     fn non_consecutive_range_writes_are_refused() {
-        let err = Command::write_range(&[(Register(250), 100), (Register(322), 500)])
+        let err = Command::write_range(Map::Nexa, &[(Register(250), 100), (Register(322), 500)])
             .expect_err("250 and 322 are not adjacent");
         assert!(matches!(err, EncodeError::NotConsecutive { .. }));
-        assert!(matches!(Command::write_range(&[]), Err(EncodeError::EmptyRange)));
+        assert!(matches!(
+            Command::write_range(Map::Nexa, &[]),
+            Err(EncodeError::EmptyRange)
+        ));
+    }
+
+    #[test]
+    fn a_write_the_devices_map_lacks_is_refused_before_it_leaves() {
+        // The last guard before octets: a NOAH has no off-grid switch and no register 322, whatever a caller
+        // above this asked for, and its own default output power is a plain write capped at 800 W.
+        for register in [322, 326, 327] {
+            assert!(
+                matches!(
+                    Command::set(Map::Noah, Register(register), 1),
+                    Err(EncodeError::NotWritable { .. })
+                ),
+                "register {register} must not be writable on a NOAH"
+            );
+        }
+        assert!(matches!(
+            Command::set(Map::Noah, Register(252), 600).expect("the NOAH's own"),
+            Command::WriteSingle { .. }
+        ));
+        assert!(matches!(
+            Command::set(Map::Noah, Register(252), 900),
+            Err(EncodeError::OutOfRange { .. })
+        ));
+        assert!(matches!(
+            Command::set(Map::Nexa, Register(252), 600),
+            Err(EncodeError::NotWritable { .. })
+        ));
     }
 
     #[test]
@@ -1130,7 +1164,7 @@ mod tests {
         // Verified on the device: writing slot1_output_power alone with 0x06 is accepted and takes
         // effect in about a second. This is the cheap path for an output-following control loop, which
         // would otherwise have to restate the window, mode and enabled flag every update.
-        let command = Command::write(Register(257), 100).expect("slot output power is writable");
+        let command = Command::write(Map::Nexa, Register(257), 100).expect("slot output power is writable");
         let frame = command.to_frame(SERIAL).expect("build");
         assert_eq!(command.message_type(), MessageType::WriteSingleRegister);
         assert_eq!(frame.body(), [0x01, 0x01, 0x00, 0x64]);
@@ -1141,7 +1175,7 @@ mod tests {
             let registers = slot_registers(slot).expect("slot exists");
             for register in registers {
                 assert!(
-                    WritableRegister::lookup(register).is_some(),
+                    WritableRegister::lookup(Map::Nexa, register).is_some(),
                     "slot {slot} register {register} should be writable"
                 );
             }
@@ -1224,14 +1258,14 @@ mod tests {
 
     #[test]
     fn slot_field_names_follow_the_register_arithmetic() {
-        let power = WritableRegister::lookup(Register(257)).expect("257");
+        let power = WritableRegister::lookup(Map::Nexa, Register(257)).expect("257");
         assert_eq!(power.name(), "slot1_output_power");
         // 254 + 5n with n counted from 0, so slot 3 starts at 264 and its mode is 266.
         assert_eq!(slot_registers(3).map(|r| r[0].number()), Some(264));
-        let mode = WritableRegister::lookup(Register(266)).expect("266");
+        let mode = WritableRegister::lookup(Map::Nexa, Register(266)).expect("266");
         assert_eq!(mode.name(), "slot3_work_mode");
         // And the neighbouring slot's fields do not bleed into it.
-        let next = WritableRegister::lookup(Register(270)).expect("270");
+        let next = WritableRegister::lookup(Map::Nexa, Register(270)).expect("270");
         assert_eq!(next.name(), "slot4_end_time");
     }
 
@@ -1378,8 +1412,8 @@ mod tests {
         // wrote. A range acknowledgement carries no value at all and a single-register one carries a value
         // only ever seen for a write accepted verbatim, so both still need a read-back — which is the claim
         // this test was really making, and it survives.
-        let range = Command::write_range(&[(Register(250), 100), (Register(251), 5)]).expect("ok");
-        let single = Command::write(Register(326), 1).expect("ok");
+        let range = Command::write_range(Map::Nexa, &[(Register(250), 100), (Register(251), 5)]).expect("ok");
+        let single = Command::write(Map::Nexa, Register(326), 1).expect("ok");
         assert!(range.is_acknowledged());
         assert!(single.is_acknowledged());
         assert!(!range.registers_to_verify().is_empty());
@@ -1389,8 +1423,8 @@ mod tests {
     #[test]
     fn commands_survive_a_wire_round_trip() {
         let commands = [
-            Command::write(Register(326), 1).expect("ok"),
-            Command::write_range(&[(Register(250), 100), (Register(251), 5)]).expect("ok"),
+            Command::write(Map::Nexa, Register(326), 1).expect("ok"),
+            Command::write_range(Map::Nexa, &[(Register(250), 100), (Register(251), 5)]).expect("ok"),
             Command::set_default_output_power(800).expect("ok"),
             Command::read(Register(322)),
             Command::time_push(stamp()).expect("ok"),

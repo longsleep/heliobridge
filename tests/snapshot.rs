@@ -71,7 +71,7 @@ fn a_register_the_map_does_not_name_is_left_out() {
 
     for (register, _) in &snapshot.values {
         assert!(
-            HoldingRegister::lookup(*register).is_some(),
+            HoldingRegister::known(*register).is_some(),
             "{register} is not in the holding map and should not have been decoded"
         );
     }

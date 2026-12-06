@@ -10,7 +10,7 @@
 
 use heliobridge::growatt::v7::decode::{FromFrame, InputBlock, RECORD_MARKER_TELEMETRY, Telemetry};
 use heliobridge::growatt::v7::frame::{Frame, MessageType};
-use heliobridge::growatt::v7::registers::{INPUT_REGISTERS, InputRegister};
+use heliobridge::growatt::v7::registers::{INPUT_REGISTERS, InputRegister, Map};
 use heliobridge::growatt::{Codec, ProtocolVersion, peek_version};
 use heliobridge::model::{Confidence, Register, Timestamp, Value};
 
@@ -369,7 +369,7 @@ fn every_documented_register_is_present_in_a_real_frame() {
     let telemetry = Telemetry::from_frame(&frame).expect("decode");
     assert_eq!(
         telemetry.readings.len(),
-        INPUT_REGISTERS.len(),
+        InputRegister::entries(Map::Nexa).count(),
         "some registers were skipped as out of range"
     );
 
@@ -388,9 +388,9 @@ fn single_register_reads_agree_with_a_full_decode() {
     let frame = Frame::parse(FIXTURES[1].wire).expect("parse");
     let telemetry = Telemetry::from_frame(&frame).expect("decode");
 
-    for entry in INPUT_REGISTERS {
+    for entry in InputRegister::entries(Map::Nexa) {
         let one = InputBlock::new(&frame)
-            .get(entry.register)
+            .get(Map::Nexa, entry.register)
             .unwrap_or_else(|| panic!("{} not readable on its own", entry.name));
         let full = telemetry
             .get(entry.name)
@@ -398,6 +398,25 @@ fn single_register_reads_agree_with_a_full_decode() {
         assert_eq!(&one.raw, &full.raw, "{}", entry.name);
         assert_eq!(one.register, full.register, "{}", entry.name);
     }
+}
+
+#[test]
+fn a_frame_decoded_with_the_noah_map_reads_the_noahs_registers() {
+    // The same octets, read as a NOAH would mean them: register 2 is the DC output rather than a fault word,
+    // and nothing is decoded from a register the NOAH does not have.
+    let frame = Frame::parse(FIXTURES[1].wire).expect("parse");
+    let nexa = Telemetry::from_frame(&frame).expect("decode");
+    let noah = Telemetry::decode(&frame, Map::Noah).expect("decode");
+
+    let faults = nexa.get("internal_faults").expect("NEXA register 2");
+    let output = noah.get("output_power").expect("NOAH register 2");
+    assert_eq!(output.register, faults.register);
+    assert_eq!(output.raw, faults.raw);
+    for absent in ["internal_faults", "ac_power", "off_grid_voltage", "grid_voltage"] {
+        assert!(noah.get(absent).is_none(), "{absent} decoded on a NOAH");
+    }
+    assert_eq!(noah.readings.len(), InputRegister::entries(Map::Noah).count());
+    assert!(noah.get("output_voltage").is_some());
 }
 
 #[test]
@@ -439,7 +458,7 @@ fn every_octet_of_the_body_is_covered_by_the_obfuscation() {
         "device id must be obfuscated on the wire"
     );
     assert_eq!(
-        InputRegister::lookup(Register(5)).map(InputRegister::offset),
+        InputRegister::lookup(Map::Nexa, Register(5)).map(InputRegister::offset),
         Some(0x59),
         "register 5 sits at 0x4F + 10"
     );

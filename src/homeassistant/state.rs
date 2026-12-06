@@ -418,7 +418,7 @@ mod tests {
     }
 
     fn fields() -> Fields {
-        Fields::of(&Catalogue::default().entities(&Growatt))
+        Fields::of(&Catalogue::default().entities(&Growatt, None))
     }
 
     #[test]
@@ -441,7 +441,7 @@ mod tests {
                 packs: 3,
                 ..Catalogue::default()
             }
-            .entities(&Growatt),
+            .entities(&Growatt, None),
         );
         let payload = StatePayload::telemetry(&view, &three, None, PowerFlows::default());
         assert_eq!(payload.get("battery1_heater"), Some(&json!("1")));
@@ -566,7 +566,12 @@ mod tests {
             flows,
             ..Catalogue::default()
         };
-        StatePayload::telemetry(view, &Fields::of(&catalogue.entities(&Growatt)), None, flows)
+        StatePayload::telemetry(
+            view,
+            &Fields::of(&catalogue.entities(&Growatt, Some(device_type))),
+            None,
+            flows,
+        )
     }
 
     #[test]
@@ -628,7 +633,7 @@ mod tests {
                 packs: 1,
                 ..Catalogue::default()
             }
-            .entities(&Growatt),
+            .entities(&Growatt, None),
         );
         let view = TelemetryView {
             timestamp: None,
@@ -739,7 +744,7 @@ mod tests {
 
     #[test]
     fn the_field_set_covers_the_whole_catalogue() {
-        let entities = Catalogue::default().entities(&Growatt);
+        let entities = Catalogue::default().entities(&Growatt, None);
         let fields = Fields::of(&entities);
         assert_eq!(fields.len(), entities.len(), "two entities share a key");
         assert!(!fields.is_empty());

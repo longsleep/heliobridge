@@ -95,6 +95,7 @@ mod tests {
     use crate::driver::arbiter::{Direction, Intent};
     use crate::growatt::v7::encode::Command;
     use crate::growatt::v7::frame::Frame;
+    use crate::growatt::v7::registers::Map;
     use crate::model::Register;
 
     const SERIAL: &str = "0EXAMPLE00000001";
@@ -107,7 +108,7 @@ mod tests {
 
     #[test]
     fn a_single_register_write_is_a_settings_write_downstream() {
-        let command = Command::set(Register(257), 100).expect("allowed");
+        let command = Command::set(Map::Nexa, Register(257), 100).expect("allowed");
         let frame = round_trip(&command);
         assert_eq!(
             frame.intent(Direction::ToDevice),
@@ -120,7 +121,7 @@ mod tests {
 
     #[test]
     fn the_same_octets_upstream_are_an_acknowledgement() {
-        let command = Command::set(Register(257), 100).expect("allowed");
+        let command = Command::set(Map::Nexa, Register(257), 100).expect("allowed");
         let frame = round_trip(&command);
         assert_eq!(
             frame.intent(Direction::ToCloud),
@@ -135,7 +136,7 @@ mod tests {
     #[test]
     fn the_composite_write_is_recognised_as_a_range() {
         // 322 is written as 321..322, which the policy must see as a settings write, not a config one.
-        let command = Command::set(Register(322), 100).expect("allowed");
+        let command = Command::set(Map::Nexa, Register(322), 100).expect("allowed");
         let frame = round_trip(&command);
         assert_eq!(
             frame.intent(Direction::ToDevice),

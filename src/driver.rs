@@ -104,19 +104,19 @@ impl Catalogue for Unknown {
     type Measurement = catalogue::Undocumented;
     type ConfigField = catalogue::Undocumented;
 
-    fn settings(&self, _slots: u16) -> Vec<Self::Setting> {
+    fn settings(&self, _device_type: Option<&str>, _slots: u16) -> Vec<Self::Setting> {
         Vec::new()
     }
 
-    fn setting(&self, _register: Register) -> Option<Self::Setting> {
+    fn setting(&self, _device_type: Option<&str>, _register: Register) -> Option<Self::Setting> {
         None
     }
 
-    fn setting_named(&self, _name: &str) -> Option<Self::Setting> {
+    fn setting_named(&self, _device_type: Option<&str>, _name: &str) -> Option<Self::Setting> {
         None
     }
 
-    fn describe(&self, register: Register) -> Self::Setting {
+    fn describe(&self, _device_type: Option<&str>, register: Register) -> Self::Setting {
         catalogue::Undocumented(register)
     }
 
@@ -128,7 +128,7 @@ impl Catalogue for Unknown {
         0
     }
 
-    fn measurements(&self) -> Vec<Self::Measurement> {
+    fn measurements(&self, _device_type: Option<&str>) -> Vec<Self::Measurement> {
         Vec::new()
     }
 
@@ -152,14 +152,19 @@ impl Catalogue for Unknown {
 impl Commands for Unknown {
     type Error = commands::Unsupported;
 
-    fn prepare(&self, _device_id: &str, _command: &Command) -> Result<Outgoing, Self::Error> {
+    fn prepare(
+        &self,
+        _device_id: &str,
+        _device_type: Option<&str>,
+        _command: &Command,
+    ) -> Result<Outgoing, Self::Error> {
         Err(commands::Unsupported)
     }
 }
 
 impl Report for Unknown {
     /// Unreachable in practice: nothing parses, so there is never a frame to report on.
-    fn report(&self, _frame: &Self::Frame<'_>, _to: &mut dyn Sink) {}
+    fn report(&self, _frame: &Self::Frame<'_>, _device_type: Option<&str>, _to: &mut dyn Sink) {}
 }
 
 impl Arbiter for Unknown {

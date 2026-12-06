@@ -349,19 +349,30 @@ pub struct Targeting {
     pub mode_in_effect: &'static str,
     /// The reading that is non-zero while the device acts on a supplied meter reading.
     pub reading_live: &'static str,
-    /// The setting that lets the device charge from the grid. On the device it is the only gate on charging
-    /// from a meter reading: while it is on, a reading below the output may be answered by drawing from the
-    /// grid.
-    pub grid_charging: &'static str,
+    /// The setting that lets the device charge from the grid, where it can. On the device it is the only gate
+    /// on charging from a meter reading: while it is on, a reading below the output may be answered by drawing
+    /// from the grid. `None` for a product that cannot charge from the grid at all.
+    pub grid_charging: Option<&'static str>,
     /// The setting the owner turns on, together with [`Self::grid_charging`], to let a negative target draw
     /// from the grid. Without it a negative target is held at zero, so a schedule that allows grid charging
     /// for another mode never lets the meter loop draw by itself.
-    pub charge_consent: &'static str,
+    pub charge_consent: Option<&'static str>,
     /// The most the device draws from the grid on a meter reading, watts: the lowest target is its negative.
+    /// Zero where it cannot draw.
     pub draw_ceiling: u16,
+    /// The reading that is the device's output itself, positive while delivering, for a product whose power
+    /// flows measure no output of their own.
+    pub output: Option<&'static str>,
 }
 
 /// What a device holds, reports and can be configured with.
+///
+/// # Per product
+///
+/// One driver serves a family of products whose registers differ, so everything a device's map decides takes
+/// the `device_type` it reported — the identity report's own words, `None` before it has arrived. A driver
+/// answers for a type it does not know as it sees fit; what it must not do is answer for one product with
+/// another's registers where it can tell them apart.
 pub trait Catalogue: Wire {
     /// One setting, in the driver's own type.
     type Setting: Setting;
@@ -371,20 +382,20 @@ pub trait Catalogue: Wire {
     type ConfigField: ConfigField;
 
     /// Every setting worth reading back and publishing, with `slots` of the schedule exposed.
-    fn settings(&self, slots: u16) -> Vec<Self::Setting>;
+    fn settings(&self, device_type: Option<&str>, slots: u16) -> Vec<Self::Setting>;
 
-    /// One setting by register, or `None` if the driver does not document it.
-    fn setting(&self, register: Register) -> Option<Self::Setting>;
+    /// One setting by register, or `None` if the device's map does not document it.
+    fn setting(&self, device_type: Option<&str>, register: Register) -> Option<Self::Setting>;
 
     /// One setting by name.
-    fn setting_named(&self, name: &str) -> Option<Self::Setting>;
+    fn setting_named(&self, device_type: Option<&str>, name: &str) -> Option<Self::Setting>;
 
     /// One setting by register, documented or not.
     ///
     /// An undocumented register is still readable and a value is still a fact; it simply has no name or
     /// bounds to render it with. A driver returns a placeholder rather than nothing, so that a caller
     /// reading a register nobody has identified does not have to invent one.
-    fn describe(&self, register: Register) -> Self::Setting;
+    fn describe(&self, device_type: Option<&str>, register: Register) -> Self::Setting;
 
     /// The settings of one schedule slot, or `None` if the device has no such slot.
     fn slot(&self, slot: u16) -> Option<Vec<Self::Setting>>;
@@ -393,7 +404,13 @@ pub trait Catalogue: Wire {
     fn slots(&self) -> u16;
 
     /// Every reading the device is known to report.
-    fn measurements(&self) -> Vec<Self::Measurement>;
+    fn measurements(&self, device_type: Option<&str>) -> Vec<Self::Measurement>;
+
+    /// One device type for each distinct catalogue this driver can give, for a caller that has to cover every
+    /// product's entities — retracting what an earlier run announced, say.
+    fn catalogued_types(&self) -> &'static [&'static str] {
+        &[]
+    }
 
     /// One configuration field by register.
     fn config(&self, register: Register) -> Option<Self::ConfigField>;
@@ -421,8 +438,9 @@ pub trait Catalogue: Wire {
         None
     }
 
-    /// How this device can be held at an output through the meter reading, or `None` where it cannot.
-    fn targeting(&self) -> Option<Targeting> {
+    /// How a device reporting `device_type` can be held at an output through the meter reading, or `None`
+    /// where it cannot.
+    fn targeting(&self, _device_type: Option<&str>) -> Option<Targeting> {
         None
     }
 }

@@ -339,7 +339,8 @@ impl<D: Registers + Describes + Enrols> Publisher<D> {
             return;
         };
 
-        let releases = match self.screen(device, payload) {
+        let device_type = session.device_type();
+        let releases = match self.screen(device, device_type.as_deref(), payload) {
             Screened::Settings(releases) => releases,
             Screened::Targets(claims) => {
                 let (targets, driver, device) = (self.targets.clone(), Arc::clone(&self.driver), device.to_owned());
@@ -353,7 +354,12 @@ impl<D: Registers + Describes + Enrols> Publisher<D> {
             Screened::Refused => return,
         };
 
-        let changes = match Change::from_payload(payload, self.options.permitted, self.driver.as_ref()) {
+        let changes = match Change::from_payload(
+            payload,
+            self.options.permitted,
+            self.driver.as_ref(),
+            device_type.as_deref(),
+        ) {
             Ok(changes) => changes,
             Err(error) => {
                 tracing::warn!(%device, %error, "refusing a command");
@@ -378,7 +384,7 @@ impl<D: Registers + Describes + Enrols> Publisher<D> {
     /// A command choosing the mode or setting a target is carried out here and nowhere else, so it must come
     /// alone: half of a payload applied as settings and half as targets would be neither all nor nothing. A
     /// write that would fight the mode — the slot's own output power, a meter reading — is refused.
-    fn screen(&self, device: &str, payload: &[u8]) -> Screened {
+    fn screen(&self, device: &str, device_type: Option<&str>, payload: &[u8]) -> Screened {
         // Anything that is not an object, or may not be written at all, is refused by the settings parser
         // with the message it always gives.
         let Ok(serde_json::Value::Object(object)) = serde_json::from_slice(payload) else {
@@ -397,7 +403,10 @@ impl<D: Registers + Describes + Enrols> Publisher<D> {
                 tracing::warn!(%device, %key, %why, "refusing a command");
                 return Screened::Refused;
             }
-            match self.targets.claim(self.driver.as_ref(), device, key, value) {
+            match self
+                .targets
+                .claim(self.driver.as_ref(), device_type, device, key, value)
+            {
                 Claim::Pass => {}
                 Claim::Release(slot) => releases.push(slot),
                 Claim::Refuse(why) => {
@@ -726,9 +735,12 @@ impl<D: Registers + Describes> Link<D> {
 
     /// The settings as published: the device's, with heliobridge's own mode and targets in.
     fn settings_view(&self) -> Vec<SettingView> {
-        let mut views = self
-            .targets
-            .overlay(self.driver.as_ref(), &self.device, &self.session.settings.borrow());
+        let mut views = self.targets.overlay(
+            self.driver.as_ref(),
+            self.device_type().as_deref(),
+            &self.device,
+            &self.session.settings.borrow(),
+        );
         views.extend(self.targets.target_views(&self.device));
         views
     }
@@ -840,8 +852,12 @@ impl<D: Registers + Describes> Link<D> {
     /// Idempotent by design: it is called whenever anything that feeds a discovery message might have
     /// moved, and compares before publishing. Announcing sixty entities on every telemetry frame would be
     /// sixty retained writes every five seconds.
+    ///
+    /// Not before the identity report: which entities a device has depends on the product it names there,
+    /// and announcing a guess would put another product's entities on a NOAH's page for the few seconds
+    /// until the report arrives — every time it connects.
     fn announce(&mut self) {
-        if self.published_for.is_none() {
+        if self.published_for.is_none() || self.session.identity.borrow().is_none() {
             return;
         }
         let device = DeviceBlock::new(
@@ -863,7 +879,7 @@ impl<D: Registers + Describes> Link<D> {
             return;
         }
 
-        let entities = catalogue.entities(self.driver.as_ref());
+        let entities = catalogue.entities(self.driver.as_ref(), self.device_type().as_deref());
         let withdrawn = self.withdraw(&entities);
         tracing::info!(
             device = %self.device,
@@ -1064,13 +1080,7 @@ impl<D: Registers + Describes> Link<D> {
 
     /// The product code the device reported in its identity, once it has.
     fn device_type(&self) -> Option<String> {
-        self.session.identity.borrow().as_ref().and_then(|identity| {
-            identity
-                .entries
-                .iter()
-                .find(|entry| entry.name.as_deref() == Some("device_type"))
-                .map(|entry| entry.value.clone())
-        })
+        self.session.device_type()
     }
 
     /// Publish the settings a session has read back.
@@ -1138,6 +1148,8 @@ impl<D: Registers + Describes> Link<D> {
         if self.published_for.is_none() {
             return;
         }
+        // Once per pass rather than per setting: it depends on the product alone.
+        let targeting = self.driver.targeting(self.device_type().as_deref());
         let Some(announced) = self.announced.as_ref() else {
             return;
         };
@@ -1168,7 +1180,7 @@ impl<D: Registers + Describes> Link<D> {
                 .as_ref()
                 .filter(|known| !known.slots.slots.is_empty())
                 .and_then(|known| {
-                    let targeting = self.driver.targeting()?;
+                    let targeting = targeting?;
                     let engaged = known.slots.slots.keys().any(|slot| {
                         self.driver
                             .slot_fields(*slot)
@@ -1578,12 +1590,49 @@ mod tests {
         }
     }
 
+    /// A running link whose device has already sent an identity report naming no product: what every test of
+    /// discovery needs, since nothing is announced before one.
+    fn identified_link(generation: Generation, options: PublisherOptions) -> Wire {
+        let wire = link(generation, options);
+        wire.session.identity.send_replace(Some(identity(None)));
+        wire
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn discovery_waits_for_the_device_to_say_what_it_is_and_then_fits_it() {
+        // Announced before the report, a NOAH would get a NEXA's entities for the seconds until it arrives,
+        // and a reconciliation to take them away again — on every connect.
+        let mut wire = link(Generation::default().next(), PublisherOptions::default());
+        settle().await;
+        let discovery = |wire: &mut Wire| -> Vec<String> {
+            wire.drain()
+                .into_iter()
+                .filter(|publication| {
+                    publication.topic.starts_with("homeassistant/") && !publication.payload.is_empty()
+                })
+                .map(|publication| publication.topic)
+                .collect()
+        };
+        assert_eq!(discovery(&mut wire), Vec::<String>::new());
+
+        wire.session.identity.send_replace(Some(identity(Some("61"))));
+        settle().await;
+        let announced = discovery(&mut wire);
+        let has = |key: &str| {
+            announced
+                .iter()
+                .any(|topic| topic.ends_with(&format!("/{DEVICE}_{key}/config")))
+        };
+        assert!(has("output_power") && has("default_output_power"), "{announced:?}");
+        assert!(!has("ac_power") && !has("off_grid_mode"), "{announced:?}");
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_link_started_after_the_broker_connected_still_announces_itself() {
         // The device connects after the broker does, so a link subscribes to the generation only once it is
         // already current — and `changed()` reports nothing that happened before. Waiting for a change
         // would mean waiting for the broker to drop.
-        let mut wire = link(Generation::default().next(), PublisherOptions::default());
+        let mut wire = identified_link(Generation::default().next(), PublisherOptions::default());
         settle().await;
 
         let discovery: Vec<Publication> = wire
@@ -1604,7 +1653,7 @@ mod tests {
         // that a run configured for one must take away — as does one that announced four battery packs
         // before the device said it has one. An empty retained payload is how that is done; without it the
         // entity stays on the device page with a state nothing will ever publish again.
-        let mut wire = link(Generation::default().next(), PublisherOptions::default());
+        let mut wire = identified_link(Generation::default().next(), PublisherOptions::default());
         settle().await;
 
         let withdrawn: Vec<Publication> = wire
@@ -1634,7 +1683,7 @@ mod tests {
     async fn a_pack_the_device_reports_is_announced_rather_than_withdrawn() {
         // The other direction, and the reason one pack is assumed before the device has said: a pack that
         // appears only adds entities, where a pack that was never there has to be taken away again.
-        let mut wire = link(Generation::default().next(), PublisherOptions::default());
+        let mut wire = identified_link(Generation::default().next(), PublisherOptions::default());
         settle().await;
         wire.drain();
 
@@ -1658,7 +1707,7 @@ mod tests {
     async fn a_link_publishes_nothing_until_the_broker_has_been_reached() {
         // Otherwise the queue fills with a discovery burst nobody can deliver, and what does arrive when
         // the broker returns was superseded while it was away.
-        let mut wire = link(Generation::default(), PublisherOptions::default());
+        let mut wire = identified_link(Generation::default(), PublisherOptions::default());
         settle().await;
         assert!(wire.drain().is_empty(), "published before the broker was reachable");
 
@@ -1916,7 +1965,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn settings_are_retained_because_nothing_republishes_them_on_a_cycle() {
-        let mut wire = link(Generation::default().next(), PublisherOptions::default());
+        let mut wire = identified_link(Generation::default().next(), PublisherOptions::default());
         settle().await;
         wire.drain();
 
@@ -1965,7 +2014,7 @@ mod tests {
         // partial for the first half-minute. A `text` entity checks its value against the length and
         // pattern it was announced with and an empty string fails both, so Home Assistant logs an error
         // for a value it was never sent. Its own topic stays silent until there is something to say.
-        let mut wire = link(Generation::default().next(), PublisherOptions::default());
+        let mut wire = identified_link(Generation::default().next(), PublisherOptions::default());
         settle().await;
         wire.drain();
 
@@ -1991,7 +2040,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_validated_setting_gets_a_topic_of_its_own_once_it_arrives() {
-        let mut wire = link(Generation::default().next(), PublisherOptions::default());
+        let mut wire = identified_link(Generation::default().next(), PublisherOptions::default());
         settle().await;
         wire.drain();
 
@@ -2016,7 +2065,7 @@ mod tests {
     async fn a_slot_in_smart_self_use_takes_its_power_setting_unavailable() {
         // The device stores the value and ignores it, reading back exactly what was written — so nothing
         // in the write itself reveals that it did nothing. Availability is the only channel that can.
-        let mut wire = link(Generation::default().next(), PublisherOptions::default());
+        let mut wire = identified_link(Generation::default().next(), PublisherOptions::default());
         settle().await;
         wire.drain();
 
@@ -2037,7 +2086,7 @@ mod tests {
         // The same reasoning as smart self-use, and for the same line of sub-MCU code: the slot's own
         // power is passed onward only in `load_first`. Battery first was missed when the gate was first
         // written, so a dashboard offered a live control that the device discards.
-        let mut wire = link(Generation::default().next(), PublisherOptions::default());
+        let mut wire = identified_link(Generation::default().next(), PublisherOptions::default());
         settle().await;
         wire.drain();
 
@@ -2050,7 +2099,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_slot_in_load_first_keeps_its_power_setting_available() {
-        let mut wire = link(Generation::default().next(), PublisherOptions::default());
+        let mut wire = identified_link(Generation::default().next(), PublisherOptions::default());
         settle().await;
         wire.drain();
 

@@ -24,11 +24,19 @@
 //! Offsets are absolute from the start of the frame, which is why [`super::Frame`] keeps the whole
 //! deobfuscated frame rather than just the body.
 //!
+//! # One table, several maps
+//!
+//! One datalogger firmware serves a family of products, and the sub-MCUs behind it answer maps that agree on
+//! most registers and differ on some: register 2 is a fault word on the NEXA 2000 and the DC output power on
+//! the NOAH 2000, which has no inverter. So every entry says which [`Map`]s it belongs to, and the tables hold
+//! an entry once however many maps share it, with its evidence beside it. A register whose meaning differs
+//! between maps has one entry per meaning, each claiming its own maps.
+//!
 //! # Why the table is a `const` slice
 //!
 //! It is validated at compile time — see the `const` assertion below, which rejects a table that is
-//! unsorted or has a duplicate register number. A generated table from an external data file was the
-//! original plan, and remains a reasonable step once the map stops changing; the property that
+//! unsorted or claims one register twice for the same map. A generated table from an external data file
+//! was the original plan, and remains a reasonable step once the map stops changing; the property that
 //! matters is that a malformed table cannot compile, and a `const` slice with a `const` check already
 //! has it, without a build script or a parser.
 
@@ -139,8 +147,61 @@ pub const GRID_DRAW_CEILING: u16 = 700;
 /// The telemetry reading naming the work mode in effect.
 pub const WORK_MODE: &str = "work_mode";
 
+/// The NOAH's DC output to its micro-inverter, register 2: its output itself, positive while delivering.
+pub const OUTPUT_POWER: &str = "output_power";
+
 /// Labels for `battery_charge_status`, input register 10.
 pub const BATTERY_STATUS_LABELS: &[&str] = &["idle", "charging", "discharging"];
+
+/// The register map a device's sub-MCU answers.
+///
+/// Chosen per product by the driver (`crate::growatt::product`); a product this build has not been taught
+/// follows the NEXA's, the map the family was first read from. A new product with a map of its own is a new
+/// variant here and its entries in the tables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Map {
+    /// The NEXA 2000's: an inverter behind the power controller, AC on-grid and off-grid.
+    #[default]
+    Nexa,
+    /// The NOAH 2000's: no inverter, DC out to a separate micro-inverter.
+    Noah,
+}
+
+impl Map {
+    /// Every map, for a caller that has to cover them all.
+    pub const ALL: [Self; 2] = [Self::Nexa, Self::Noah];
+
+    /// This map as a member of a [`Maps`] set.
+    const fn bit(self) -> u8 {
+        match self {
+            Self::Nexa => 0b01,
+            Self::Noah => 0b10,
+        }
+    }
+}
+
+/// The maps a table entry belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Maps(u8);
+
+impl Maps {
+    /// The NEXA 2000's map alone.
+    pub const NEXA: Self = Self(Map::Nexa.bit());
+    /// The NOAH 2000's map alone.
+    pub const NOAH: Self = Self(Map::Noah.bit());
+    /// Both: what the NEXA and the NOAH share, which is most of it.
+    pub const FAMILY: Self = Self(Map::Nexa.bit() | Map::Noah.bit());
+
+    /// Whether `map` is one of these.
+    pub const fn has(self, map: Map) -> bool {
+        self.0 & map.bit() != 0
+    }
+
+    /// Whether no map is in both sets.
+    const fn disjoint(self, other: Self) -> bool {
+        self.0 & other.0 == 0
+    }
+}
 
 /// One entry in the input register map.
 #[derive(Debug, Copy, Clone)]
@@ -162,6 +223,8 @@ pub struct InputRegister {
     /// For a value whose absence is indistinguishable from a legitimate reading: a meter reporting 0 W and
     /// no meter at all are both `0` in register 19, and only register 6 separates them.
     pub gated_by: Option<&'static str>,
+    /// The maps this entry belongs to.
+    pub maps: Maps,
 }
 
 impl InputRegister {
@@ -181,6 +244,7 @@ impl InputRegister {
             scaling,
             confidence,
             gated_by: None,
+            maps: Maps::FAMILY,
         }
     }
 
@@ -200,6 +264,7 @@ impl InputRegister {
             scaling,
             confidence,
             gated_by: None,
+            maps: Maps::FAMILY,
         }
     }
 
@@ -213,6 +278,7 @@ impl InputRegister {
             scaling: Scaling::UNIT,
             confidence,
             gated_by: None,
+            maps: Maps::FAMILY,
         }
     }
 
@@ -231,6 +297,7 @@ impl InputRegister {
             scaling: Scaling::UNIT,
             confidence,
             gated_by: None,
+            maps: Maps::FAMILY,
         }
     }
 
@@ -244,12 +311,19 @@ impl InputRegister {
             scaling: Scaling::UNIT,
             confidence,
             gated_by: None,
+            maps: Maps::FAMILY,
         }
     }
 
     /// The same entry, meaningless unless `reading` is non-zero.
     const fn gated_by(mut self, reading: &'static str) -> Self {
         self.gated_by = Some(reading);
+        self
+    }
+
+    /// The same entry, in `maps` alone.
+    const fn only(mut self, maps: Maps) -> Self {
+        self.maps = maps;
         self
     }
 
@@ -262,14 +336,22 @@ impl InputRegister {
         INPUT_BASE_OFFSET.saturating_add(index.saturating_mul(2))
     }
 
-    /// Look up an entry by register number.
+    /// Look up the entry a map gives a register number.
     ///
-    /// Binary search, which the compile-time sortedness check makes safe to rely on.
-    pub fn lookup(register: Register) -> Option<&'static Self> {
-        let index = INPUT_REGISTERS
-            .binary_search_by_key(&register, |entry| entry.register)
-            .ok()?;
-        INPUT_REGISTERS.get(index)
+    /// A binary search to the register's first entry, which the compile-time ordering check makes safe to
+    /// rely on, then the entries sharing that number until one belongs to `map`.
+    pub fn lookup(map: Map, register: Register) -> Option<&'static Self> {
+        let first = INPUT_REGISTERS.partition_point(|entry| entry.register < register);
+        INPUT_REGISTERS
+            .get(first..)?
+            .iter()
+            .take_while(|entry| entry.register == register)
+            .find(|entry| entry.maps.has(map))
+    }
+
+    /// Every entry of one map, in register order.
+    pub fn entries(map: Map) -> impl Iterator<Item = &'static Self> {
+        INPUT_REGISTERS.iter().filter(move |entry| entry.maps.has(map))
     }
 
     /// The absolute frame offset this entry is read from.
@@ -319,10 +401,14 @@ pub const INPUT_REGISTERS: &[InputRegister] = {
         //
         // Carried as integers rather than enumerations, so a consumer sees the whole word and can report
         // one it does not recognise verbatim.
-        Entry::int(2, "internal_faults", Observed),
-        Entry::int(3, "grid_faults", Observed),
-        Entry::int(4, "output_faults", Observed),
-        Entry::float(5, "ac_power", Watt, Scaling::SIGNED, Verified),
+        Entry::int(2, "internal_faults", Observed).only(Maps::NEXA),
+        // The NOAH has no fault word here: register 2 is its DC output to the micro-inverter, in watts. Named
+        // so by two independent NOAH tables, and 356 in a recorded NOAH frame beside 27.97 V on register 109,
+        // a plausible 12.7 A.
+        Entry::float(2, "output_power", Watt, Scaling::UNIT, Observed).only(Maps::NOAH),
+        Entry::int(3, "grid_faults", Observed).only(Maps::NEXA),
+        Entry::int(4, "output_faults", Observed).only(Maps::NEXA),
+        Entry::float(5, "ac_power", Watt, Scaling::SIGNED, Verified).only(Maps::NEXA),
         // Whether a smart meter is currently reporting. Rises one telemetry cycle after a reading reaches
         // the device and clears about 123 s after the last one, which is the reading's lifetime. It is what
         // separates a genuine reading of 0 W from no meter at all, since register 19 shows 0 for both.
@@ -359,7 +445,7 @@ pub const INPUT_REGISTERS: &[InputRegister] = {
         // The device's own report of whether it is running off-grid, as against `off_grid_mode` (holding
         // register 327), which is what it was told to do. The sub-MCU copies 327 straight into this, so a
         // disagreement means the write has not taken effect yet rather than that the device refused.
-        Entry::int(18, "off_grid_mode_active", Observed),
+        Entry::int(18, "off_grid_mode_active", Observed).only(Maps::NEXA),
         // A smart meter's own measurement of grid flow, positive on import. Zero whenever no meter is
         // reporting, whatever the real grid current. Register 20 is adjacent and identically shaped but
         // stays at zero even with a meter reading present.
@@ -430,9 +516,9 @@ pub const INPUT_REGISTERS: &[InputRegister] = {
         // charge from the grid: 81 advanced 35 units for 31.4 Wh imported, 82 did not move. So they are two
         // quantities, and 81 is not understood — the scale fitting its behaviour under import is a hundred
         // times the one fitting its behaviour while exporting.
-        Entry::float(81, "unknown_81", NoUnit, Scaling::UNIT, Inferred),
+        Entry::float(81, "unknown_81", NoUnit, Scaling::UNIT, Inferred).only(Maps::NEXA),
         // 82 is the half that behaves consistently: it advances with AC output and ignores grid import.
-        Entry::float(82, "ac_output_energy_today", KilowattHour, Scaling::TENTHS, Observed),
+        Entry::float(82, "ac_output_energy_today", KilowattHour, Scaling::TENTHS, Observed).only(Maps::NEXA),
         // The vendor's interconnected smart plugs, which the sub-MCU calls `APP_SMART_CONNECT_FLAG` and
         // `APP_SMART_POWER`. 89 is not merely related to `household_load_excl_groplug` — it is the term
         // that field subtracts: register 17 is register 16 minus this one. Both stay at zero for an
@@ -455,48 +541,53 @@ pub const INPUT_REGISTERS: &[InputRegister] = {
         Entry::float(100, "battery_cell_voltage_min", Volt, Scaling::THOUSANDTHS, Observed),
         Entry::int(101, "battery_cycles", Observed),
         Entry::float(102, "battery_soh", Percent, Scaling::UNIT, Observed),
-        Entry::float(103, "pv3_voltage", Volt, Scaling::HUNDREDTHS, Observed),
-        Entry::float(104, "pv3_current", Ampere, Scaling::HUNDREDTHS, Observed),
-        Entry::float(105, "pv3_temp", Celsius, Scaling::KELVIN_TENTHS, Verified),
-        Entry::float(106, "pv4_voltage", Volt, Scaling::HUNDREDTHS, Observed),
-        Entry::float(107, "pv4_current", Ampere, Scaling::HUNDREDTHS, Observed),
-        Entry::float(108, "pv4_temp", Celsius, Scaling::KELVIN_TENTHS, Verified),
+        // The third and fourth strings. The NOAH has two inputs, and reads zero here.
+        Entry::float(103, "pv3_voltage", Volt, Scaling::HUNDREDTHS, Observed).only(Maps::NEXA),
+        Entry::float(104, "pv3_current", Ampere, Scaling::HUNDREDTHS, Observed).only(Maps::NEXA),
+        Entry::float(105, "pv3_temp", Celsius, Scaling::KELVIN_TENTHS, Verified).only(Maps::NEXA),
+        Entry::float(106, "pv4_voltage", Volt, Scaling::HUNDREDTHS, Observed).only(Maps::NEXA),
+        Entry::float(107, "pv4_current", Ampere, Scaling::HUNDREDTHS, Observed).only(Maps::NEXA),
+        Entry::float(108, "pv4_temp", Celsius, Scaling::KELVIN_TENTHS, Verified).only(Maps::NEXA),
         // 110, 111 and 117 use the signed-power encoding, so they are probably power values.
         // The off-grid output: what the device's own socket delivers, and zero in every frame until the
         // device is put into off-grid mode. Established by connecting a lamp, then two: voltage held
         // 230.0 V, current and power both roughly doubled, and 111 matched |ac_power| to the decimal.
-        Entry::float(109, "off_grid_voltage", Volt, Scaling::TENTHS, Verified),
-        Entry::float(110, "off_grid_current", Ampere, Scaling::new(0.01, -300.0), Verified),
-        Entry::float(111, "off_grid_power", Watt, Scaling::new(0.1, -3000.0), Verified),
+        Entry::float(109, "off_grid_voltage", Volt, Scaling::TENTHS, Verified).only(Maps::NEXA),
+        // On the NOAH the same register is its DC output voltage, in hundredths: 50.20 V while charging with
+        // the output idle, 27.97 V under 356 W, about 4 V with the output off — and the datasheet's 40–50 V.
+        // Not the pack: sixteen cells at 3.35 V make 53.6 V beside the 50.20.
+        Entry::float(109, "output_voltage", Volt, Scaling::HUNDREDTHS, Observed).only(Maps::NOAH),
+        Entry::float(110, "off_grid_current", Ampere, Scaling::new(0.01, -300.0), Verified).only(Maps::NEXA),
+        Entry::float(111, "off_grid_power", Watt, Scaling::new(0.1, -3000.0), Verified).only(Maps::NEXA),
         // The inverter's DC input voltage, which the power controller calls `GET_INV_INPUT_V` (F191). It is the
         // pack voltage only while current flows: with the battery idle the input floats, and at the discharge
         // floor with weak sun it swung between 18 and 58 V every few seconds while the cells sat at 52.6 V.
         // Across three months it was within 5 % of 16 × the mean cell in every frame carrying at least
         // 0.5 A, and off in 0.28 % of frames overall, all of them idle.
-        Entry::float(112, "inverter_input_voltage", Volt, Scaling::TENTHS, Observed),
+        Entry::float(112, "inverter_input_voltage", Volt, Scaling::TENTHS, Observed).only(Maps::NEXA),
         // The inverter's own temperature, which the sub-MCU calls `INV_TEMP` and biases the same way it
         // biases the pack temperatures. Distinct from `device_temp`: across the capture this runs
         // 11.8 to 74.7 °C while `device_temp` peaks at 51.1 °C, which is a heatsink against a board.
-        Entry::float(113, "inverter_temp", Celsius, Scaling::KELVIN_TENTHS, Observed),
+        Entry::float(113, "inverter_temp", Celsius, Scaling::KELVIN_TENTHS, Observed).only(Maps::NEXA),
         // The inverter's DC bus, which the power controller calls `GET_INV_BUS_V` (F192). 406.6 to 482.7 V in
         // every frame where the device fed the grid, and about 14.6 V with the inverter stopped.
-        Entry::float(114, "inverter_bus_voltage", Volt, Scaling::TENTHS, Observed),
-        Entry::float(115, "grid_voltage", Volt, Scaling::HUNDREDTHS, Observed),
+        Entry::float(114, "inverter_bus_voltage", Volt, Scaling::TENTHS, Observed).only(Maps::NEXA),
+        Entry::float(115, "grid_voltage", Volt, Scaling::HUNDREDTHS, Observed).only(Maps::NEXA),
         // The on-grid half: zero while the device runs off-grid, which is what separates it from
         // register 5. Register 5 reports whichever output is live; this one only the grid.
-        Entry::float(116, "on_grid_power", Watt, Scaling::new(0.1, -3000.0), Verified),
+        Entry::float(116, "on_grid_power", Watt, Scaling::new(0.1, -3000.0), Verified).only(Maps::NEXA),
         // Grid current, and the sign is the opposite of `ac_power`'s. Dividing `ac_power` by it gives
         // 230.4 V against a measured grid voltage of 233.1 V, which is what fixes the hundredth-amp
         // scale. It carries no information `ac_power` does not — the two correlate at −0.9994 — so it is
         // here to be correct rather than because a dashboard needs it.
-        Entry::float(117, "grid_current", Ampere, Scaling::new(0.01, -300.0), Observed),
+        Entry::float(117, "grid_current", Ampere, Scaling::new(0.01, -300.0), Observed).only(Maps::NEXA),
         // The battery's own current, and the one reading this device takes on the battery's DC side:
         // `battery_charge_power` is a balance taken past the converter, and `battery_soc_total` comes from
         // a gauge that drifts. Positive while charging, and ±17.6 A at the extremes — which at pack voltage
         // is the 800 to 1000 W the hardware is rated for, and is what settles the scale as tenths of an amp
         // rather than hundredths or units. Multiplied by 112, which is the pack voltage whenever this is not
         // zero, it tracks `battery_charge_power` at 0.9989, the two differing by the converter's losses.
-        Entry::float(118, "battery_current", Ampere, Scaling::new(0.1, -3000.0), Observed),
+        Entry::float(118, "battery_current", Ampere, Scaling::new(0.1, -3000.0), Observed).only(Maps::NEXA),
         // Four component versions in two registers, one per octet. Together with the datalogger's own
         // version they make the six-field string the vendor identifies a release by; see
         // `super::version`. Not published as entities in their own right — the assembled version is.
@@ -507,21 +598,30 @@ pub const INPUT_REGISTERS: &[InputRegister] = {
 
 // --- compile-time validation ---------------------------------------------------------------------
 
-/// Reject a table that is unsorted or contains a duplicate register number.
+/// Reject a table that is unsorted, or claims one register twice for the same map.
 ///
-/// Strictly increasing gives both properties at once, and sortedness is what makes the binary search
-/// in [`input_register`] correct. This is the check a generated table would have been written to
+/// Non-decreasing register numbers, with entries sharing a number belonging to disjoint maps. Sortedness is
+/// what makes the binary search in [`InputRegister::lookup`] correct; disjointness is what makes the entry it
+/// finds for a map the only one. Each entry is checked against every earlier one with its number, so a run
+/// of three is covered as well as a pair. This is the check a generated table would have been written to
 /// provide.
 #[expect(
     clippy::indexing_slicing,
     clippy::arithmetic_side_effects,
     reason = "const context: slice::get is not const, and const overflow is a compile error anyway"
 )]
-const fn strictly_increasing(table: &[InputRegister]) -> bool {
+const fn ordered(table: &[InputRegister]) -> bool {
     let mut i = 1;
     while i < table.len() {
-        if table[i - 1].register.0 >= table[i].register.0 {
+        if table[i - 1].register.0 > table[i].register.0 {
             return false;
+        }
+        let mut j = i;
+        while j > 0 && table[j - 1].register.0 == table[i].register.0 {
+            if !table[j - 1].maps.disjoint(table[i].maps) {
+                return false;
+            }
+            j -= 1;
         }
         i += 1;
     }
@@ -529,8 +629,8 @@ const fn strictly_increasing(table: &[InputRegister]) -> bool {
 }
 
 const _: () = assert!(
-    strictly_increasing(INPUT_REGISTERS),
-    "INPUT_REGISTERS must be sorted by register number with no duplicates"
+    ordered(INPUT_REGISTERS),
+    "INPUT_REGISTERS must be sorted by register number, with a register claimed at most once per map"
 );
 
 // --- holding registers: settings, read/write ------------------------------------------------------
@@ -623,6 +723,8 @@ pub struct HoldingRegister {
     pub confidence: Confidence,
     /// Another setting whose value can make this one ineffective, where one does.
     pub superseded_by: Option<Supersession>,
+    /// The maps this entry belongs to.
+    pub maps: Maps,
 }
 
 /// A setting that overrides another, so that writing the other has no effect.
@@ -658,6 +760,7 @@ impl HoldingRegister {
             unit,
             confidence,
             superseded_by: None,
+            maps: Maps::FAMILY,
         }
     }
 
@@ -670,6 +773,7 @@ impl HoldingRegister {
             unit: Unit::None,
             confidence,
             superseded_by: None,
+            maps: Maps::FAMILY,
         }
     }
 
@@ -682,6 +786,7 @@ impl HoldingRegister {
             unit: Unit::None,
             confidence,
             superseded_by: None,
+            maps: Maps::FAMILY,
         }
     }
 
@@ -694,6 +799,7 @@ impl HoldingRegister {
             unit: Unit::None,
             confidence,
             superseded_by: None,
+            maps: Maps::FAMILY,
         }
     }
 
@@ -711,6 +817,7 @@ impl HoldingRegister {
             unit: Unit::None,
             confidence,
             superseded_by: None,
+            maps: Maps::FAMILY,
         }
     }
 
@@ -720,15 +827,32 @@ impl HoldingRegister {
         self
     }
 
-    /// Look up a holding register, including the schedule slots.
+    /// The same entry, in `maps` alone.
+    const fn only(mut self, maps: Maps) -> Self {
+        self.maps = maps;
+        self
+    }
+
+    /// Look up the entry a map gives a holding register, including the schedule slots.
     ///
     /// Returns by value rather than by reference because slot entries are computed: nine slots of five
     /// registers is 45 entries that would otherwise have to be written out to be borrowed from.
-    pub fn lookup(register: Register) -> Option<Self> {
-        if let Some(found) = HOLDING_REGISTERS.iter().find(|entry| entry.register == register) {
+    pub fn lookup(map: Map, register: Register) -> Option<Self> {
+        if let Some(found) = HOLDING_REGISTERS
+            .iter()
+            .find(|entry| entry.register == register && entry.maps.has(map))
+        {
             return Some(*found);
         }
         Self::slot_field(register)
+    }
+
+    /// The entry any map gives a holding register, for a caller that does not know the device's map.
+    ///
+    /// Only for recognising a register as a setting at all — decoding a snapshot, classifying a frame the
+    /// cloud sent. Anything that writes asks [`Self::lookup`] with the device's own map.
+    pub fn known(register: Register) -> Option<Self> {
+        Map::ALL.into_iter().find_map(|map| Self::lookup(map, register))
     }
 
     /// The slot entry covering a register, if it falls inside the schedule block.
@@ -796,8 +920,12 @@ impl HoldingRegister {
     ///
     /// Ordered with the fixed settings first and the slots after, so the interesting values arrive early if
     /// the sequence is interrupted.
-    pub fn resync_set(slots: u16) -> Vec<Self> {
-        let mut out: Vec<Self> = HOLDING_REGISTERS.to_vec();
+    pub fn resync_set(map: Map, slots: u16) -> Vec<Self> {
+        let mut out: Vec<Self> = HOLDING_REGISTERS
+            .iter()
+            .filter(|entry| entry.maps.has(map))
+            .copied()
+            .collect();
         for slot in 1..=slots.min(SLOT_COUNT) {
             if let Some(entries) = Self::slot(slot) {
                 out.extend_from_slice(&entries);
@@ -929,23 +1057,26 @@ const SLOT_FIELD_NAMES: [[&str; 5]; 9] = [
 /// value, or a write to it on its own, neither of which was ever observed. Registers 341 and 342 are
 /// absent for the same reason.
 pub const HOLDING_REGISTERS: &[HoldingRegister] = {
-    use Confidence::Verified;
+    use Confidence::{Observed, Verified};
     use HoldingRegister as Entry;
 
     &[
         Entry::range(250, "charge_limit_upper", 70, 100, Unit::Percent, Verified),
         Entry::range(251, "charge_limit_lower", 0, 30, Unit::Percent, Verified),
-        Entry::flag(303, "ac_couple_enabled", Verified),
-        Entry::flag(304, "always_on", Verified),
-        Entry::flag(305, "ac_output_always_on", Verified),
+        // The NOAH keeps its default output power here rather than at 322, which it does not serve. Named by
+        // two independent NOAH tables. Its ceiling is the datasheet's 800 W output: the NOAH has no Power+.
+        Entry::range(252, "default_output_power", 0, 800, Unit::Watt, Observed).only(Maps::NOAH),
+        Entry::flag(303, "ac_couple_enabled", Verified).only(Maps::NEXA),
+        Entry::flag(304, "always_on", Verified).only(Maps::NEXA),
+        Entry::flag(305, "ac_output_always_on", Verified).only(Maps::NEXA),
         // Ceiling is 800 W unless power_plus (325) is set; the device clamps and re-clamps on its own,
         // so the domain is the wider one and the caller must read back.
-        Entry::range(322, "default_output_power", 0, 1000, Unit::Watt, Verified),
-        Entry::flag(323, "anti_backflow_enabled", Verified),
-        Entry::range(324, "anti_backflow_power_percent", 0, 100, Unit::Percent, Verified),
-        Entry::flag(325, "power_plus", Verified),
-        Entry::flag(326, "grid_power_allowed", Verified),
-        Entry::flag(327, "off_grid_mode", Verified),
+        Entry::range(322, "default_output_power", 0, 1000, Unit::Watt, Verified).only(Maps::NEXA),
+        Entry::flag(323, "anti_backflow_enabled", Verified).only(Maps::NEXA),
+        Entry::range(324, "anti_backflow_power_percent", 0, 100, Unit::Percent, Verified).only(Maps::NEXA),
+        Entry::flag(325, "power_plus", Verified).only(Maps::NEXA),
+        Entry::flag(326, "grid_power_allowed", Verified).only(Maps::NEXA),
+        Entry::flag(327, "off_grid_mode", Verified).only(Maps::NEXA),
     ]
 };
 
@@ -1178,7 +1309,7 @@ pub const CONFIG_REGISTERS: &[ConfigRegister] = {
 mod tests {
     use super::{
         BATTERY_STATUS_LABELS, CONFIG_REGISTER_LAST, CONFIG_REGISTERS, ConfigRegister, INPUT_BASE_OFFSET,
-        INPUT_REGISTERS, InputRegister, Kind, Role, WORK_MODE_LABELS,
+        INPUT_REGISTERS, InputRegister, Kind, Map, Role, WORK_MODE_LABELS,
     };
     use crate::model::{Confidence, Raw, Register, Scaling, Unit, Value};
 
@@ -1199,23 +1330,47 @@ mod tests {
 
     #[test]
     fn lookup_finds_entries_and_rejects_gaps() {
-        let ac = InputRegister::lookup(Register(5)).expect("register 5 is documented");
+        let ac = InputRegister::lookup(Map::Nexa, Register(5)).expect("register 5 is documented");
         assert_eq!(ac.name, "ac_power");
         assert_eq!(ac.unit, Unit::Watt);
         assert!(ac.scaling.is_signed());
 
         // 9 and 69 are gaps in the map, not registers with unknown meaning.
-        assert!(InputRegister::lookup(Register(9)).is_none());
-        assert!(InputRegister::lookup(Register(69)).is_none());
+        assert!(InputRegister::lookup(Map::Nexa, Register(9)).is_none());
+        assert!(InputRegister::lookup(Map::Nexa, Register(69)).is_none());
     }
 
     #[test]
-    fn every_name_is_unique() {
-        let mut names: Vec<&str> = INPUT_REGISTERS.iter().map(|entry| entry.name).collect();
-        let before = names.len();
-        names.sort_unstable();
-        names.dedup();
-        assert_eq!(names.len(), before, "duplicate field name in INPUT_REGISTERS");
+    fn a_register_means_what_the_devices_map_says() {
+        // Register 2 is a fault word on the NEXA and the DC output on the NOAH; read with the wrong map, a
+        // NOAH delivering 356 W would report fault flags 0x0164.
+        let nexa = InputRegister::lookup(Map::Nexa, Register(2)).expect("NEXA 2");
+        let noah = InputRegister::lookup(Map::Noah, Register(2)).expect("NOAH 2");
+        assert_eq!((nexa.name, noah.name), ("internal_faults", "output_power"));
+        assert_eq!(noah.unit, Unit::Watt);
+        let voltage = InputRegister::lookup(Map::Noah, Register(109)).expect("NOAH 109");
+        assert_eq!(voltage.decode(Raw(5020)).to_string(), "50.2");
+
+        // What the NOAH has no counterpart for is absent from its map, not decoded as zero.
+        for number in [5, 18, 103, 112, 116, 118] {
+            assert!(InputRegister::lookup(Map::Noah, Register(number)).is_none(), "{number}");
+        }
+        // And what both share is the same entry.
+        assert_eq!(
+            InputRegister::lookup(Map::Noah, Register(13)).map(|e| e.name),
+            Some("battery_soc_total")
+        );
+    }
+
+    #[test]
+    fn every_name_is_unique_within_a_map() {
+        for map in Map::ALL {
+            let mut names: Vec<&str> = InputRegister::entries(map).map(|entry| entry.name).collect();
+            let before = names.len();
+            names.sort_unstable();
+            names.dedup();
+            assert_eq!(names.len(), before, "duplicate field name in the {map:?} map");
+        }
     }
 
     #[test]
@@ -1234,7 +1389,7 @@ mod tests {
 
     #[test]
     fn enum_registers_decode_their_labels() {
-        let work_mode = InputRegister::lookup(Register(8)).expect("register 8");
+        let work_mode = InputRegister::lookup(Map::Nexa, Register(8)).expect("register 8");
         assert_eq!(
             work_mode.decode(Raw(1)),
             Value::Enum {
@@ -1274,7 +1429,7 @@ mod tests {
         // Named after an intent, not a confirmed measurement. Register 16 in particular tracked the
         // output setpoint closely enough to be mistaken for AC output during the protocol work.
         for number in [16, 17] {
-            let entry = InputRegister::lookup(Register(number)).expect("documented");
+            let entry = InputRegister::lookup(Map::Nexa, Register(number)).expect("documented");
             assert_eq!(entry.confidence, Confidence::Inferred, "register {number}");
         }
     }
@@ -1283,23 +1438,27 @@ mod tests {
     fn the_resync_set_covers_the_settings_plus_the_exposed_slots() {
         use super::HoldingRegister;
 
+        let fixed = super::HOLDING_REGISTERS
+            .iter()
+            .filter(|entry| entry.maps.has(Map::Nexa))
+            .count();
         // The documented settings, then six per exposed slot: the five contiguous registers and the
         // repeat mask, which lives in a block of its own.
-        let one = HoldingRegister::resync_set(1);
-        assert_eq!(one.len(), super::HOLDING_REGISTERS.len() + 6);
-        let nine = HoldingRegister::resync_set(9);
-        assert_eq!(nine.len(), super::HOLDING_REGISTERS.len() + 54);
+        let one = HoldingRegister::resync_set(Map::Nexa, 1);
+        assert_eq!(one.len(), fixed + 6);
+        let nine = HoldingRegister::resync_set(Map::Nexa, 9);
+        assert_eq!(nine.len(), fixed + 54);
 
         // Fixed settings come first, so the interesting values arrive early if the sequence is cut short.
         assert_eq!(one.first().map(|e| e.register), Some(Register(250)));
         assert!(
-            one.get(super::HOLDING_REGISTERS.len()).map(|e| e.name) == Some("slot1_start_time"),
+            one.get(fixed).map(|e| e.name) == Some("slot1_start_time"),
             "the slots should follow the fixed settings"
         );
 
         // Asking for more slots than exist is clamped rather than refused: the caller's number came from
         // configuration, and nine is the honest answer to "give me twenty".
-        assert_eq!(HoldingRegister::resync_set(99).len(), nine.len());
+        assert_eq!(HoldingRegister::resync_set(Map::Nexa, 99).len(), nine.len());
 
         // Register 321 must not appear. It is unknown, and reading is harmless — but the resync set is
         // also what will drive published entities, and an unknown register has nothing to publish.
@@ -1307,19 +1466,41 @@ mod tests {
     }
 
     #[test]
+    fn a_noah_is_asked_only_for_the_settings_it_has() {
+        use super::HoldingRegister;
+
+        // A NOAH does not answer 322, and a read it ignores costs the resync its timeout. Its default output
+        // power is 252, under the same name, capped at its 800 W rating.
+        let noah = HoldingRegister::resync_set(Map::Noah, 1);
+        let registers: Vec<u16> = noah.iter().map(|e| e.register.number()).collect();
+        assert!(
+            registers.iter().all(|number| !(303..=327).contains(number)),
+            "{registers:?}"
+        );
+        let power = noah
+            .iter()
+            .find(|e| e.name == "default_output_power")
+            .expect("the NOAH's own");
+        assert_eq!(power.register, Register(252));
+        assert_eq!(power.domain, super::Domain::Range { min: 0, max: 800 });
+        assert!(HoldingRegister::lookup(Map::Nexa, Register(252)).is_none());
+        assert!(HoldingRegister::lookup(Map::Noah, Register(327)).is_none());
+    }
+
+    #[test]
     fn holding_registers_decode_their_own_values() {
         use super::HoldingRegister;
 
-        let flag = HoldingRegister::lookup(Register(326)).expect("grid_power_allowed");
+        let flag = HoldingRegister::lookup(Map::Nexa, Register(326)).expect("grid_power_allowed");
         assert_eq!(flag.decode(Raw(1)), Value::Int(1));
         assert_eq!(flag.decode(Raw(0)), Value::Int(0));
         // Anything non-zero is on; the device is not obliged to store exactly 1.
         assert_eq!(flag.decode(Raw(7)), Value::Int(1));
 
-        let start = HoldingRegister::lookup(Register(254)).expect("slot1_start_time");
+        let start = HoldingRegister::lookup(Map::Nexa, Register(254)).expect("slot1_start_time");
         assert_eq!(start.decode(Raw(0x173B)), Value::TimeOfDay { hour: 23, minute: 59 });
 
-        let mode = HoldingRegister::lookup(Register(256)).expect("slot1_work_mode");
+        let mode = HoldingRegister::lookup(Map::Nexa, Register(256)).expect("slot1_work_mode");
         assert_eq!(
             mode.decode(Raw(1)),
             Value::Enum {
@@ -1328,18 +1509,18 @@ mod tests {
             }
         );
 
-        let power = HoldingRegister::lookup(Register(322)).expect("default_output_power");
+        let power = HoldingRegister::lookup(Map::Nexa, Register(322)).expect("default_output_power");
         assert_eq!(power.decode(Raw(800)), Value::Int(800));
     }
 
     #[test]
     fn text_registers_declare_their_span() {
-        let part = InputRegister::lookup(Register(21)).expect("register 21");
+        let part = InputRegister::lookup(Map::Nexa, Register(21)).expect("register 21");
         assert_eq!(part.kind, Kind::Text { registers: 2 });
         // Four parts of two registers each: the 16-character serial.
         let total: u16 = [21, 23, 25, 27]
             .iter()
-            .filter_map(|n| InputRegister::lookup(Register(*n)))
+            .filter_map(|n| InputRegister::lookup(Map::Nexa, Register(*n)))
             .filter_map(|e| match e.kind {
                 Kind::Text { registers } => Some(registers),
                 _ => None,

@@ -154,6 +154,7 @@ impl Change {
         payload: &[u8],
         permitted: Permitted,
         driver: &D,
+        device_type: Option<&str>,
     ) -> Result<Vec<Self>, CommandError> {
         let value: Value = serde_json::from_slice(payload).map_err(|_ignored| CommandError::Malformed)?;
         let object = value.as_object().ok_or(CommandError::Malformed)?;
@@ -163,12 +164,18 @@ impl Change {
 
         object
             .iter()
-            .map(|(key, value)| Self::one(key, value, permitted, driver))
+            .map(|(key, value)| Self::one(key, value, permitted, driver, device_type))
             .collect()
     }
 
-    /// One field of a command payload.
-    fn one<D: Catalogue>(key: &str, value: &Value, permitted: Permitted, driver: &D) -> Result<Self, CommandError> {
+    /// One field of a command payload, for a device reporting `device_type`.
+    fn one<D: Catalogue>(
+        key: &str,
+        value: &Value,
+        permitted: Permitted,
+        driver: &D,
+        device_type: Option<&str>,
+    ) -> Result<Self, CommandError> {
         if let Some(action) = Self::action(key, permitted, driver) {
             return action;
         }
@@ -180,7 +187,7 @@ impl Change {
         }
 
         let setting = driver
-            .setting_named(key)
+            .setting_named(device_type, key)
             .ok_or_else(|| CommandError::Unknown { key: key.to_owned() })?;
 
         if !permitted.allows(key) {
@@ -371,7 +378,7 @@ mod tests {
     use crate::model::Register;
 
     fn parse(payload: &str) -> Result<Vec<Change>, CommandError> {
-        Change::from_payload(payload.as_bytes(), Permitted::default(), &Growatt)
+        Change::from_payload(payload.as_bytes(), Permitted::default(), &Growatt, None)
     }
 
     /// The one change a payload asks for.
@@ -473,7 +480,7 @@ mod tests {
             ..Permitted::default()
         };
         for payload in [r#"{"always_on": 1}"#, r#"{"slot1_output_power": 100}"#] {
-            let error = Change::from_payload(payload.as_bytes(), permitted, &Growatt).expect_err(payload);
+            let error = Change::from_payload(payload.as_bytes(), permitted, &Growatt, None).expect_err(payload);
             assert!(matches!(error, CommandError::Refused { .. }), "{error:?}");
         }
     }
@@ -486,18 +493,18 @@ mod tests {
             power_plus: false,
             ..Permitted::default()
         };
-        let error = Change::from_payload(br#"{"power_plus": 1}"#, permitted, &Growatt).expect_err("refused");
+        let error = Change::from_payload(br#"{"power_plus": 1}"#, permitted, &Growatt, None).expect_err("refused");
         assert!(matches!(error, CommandError::Refused { .. }), "{error:?}");
         // Turning it *off* is refused too: the register is unreachable, not one-directional, so the device
         // keeps whatever it was set to elsewhere.
         assert!(
-            Change::from_payload(br#"{"power_plus": 0}"#, permitted, &Growatt).is_err(),
+            Change::from_payload(br#"{"power_plus": 0}"#, permitted, &Growatt, None).is_err(),
             "the register is unreachable, in either direction"
         );
 
         // Everything else still works, and Power+ still works when it is allowed.
-        assert!(Change::from_payload(br#"{"always_on": 1}"#, permitted, &Growatt).is_ok());
-        assert!(Change::from_payload(br#"{"power_plus": 1}"#, Permitted::default(), &Growatt).is_ok());
+        assert!(Change::from_payload(br#"{"always_on": 1}"#, permitted, &Growatt, None).is_ok());
+        assert!(Change::from_payload(br#"{"power_plus": 1}"#, Permitted::default(), &Growatt, None).is_ok());
     }
 
     #[test]
@@ -511,7 +518,8 @@ mod tests {
 
     #[test]
     fn a_restart_is_accepted_and_sent_without_a_read_back() {
-        let changes = Change::from_payload(br#"{"restart": 1}"#, Permitted::default(), &Growatt).expect("accepted");
+        let changes =
+            Change::from_payload(br#"{"restart": 1}"#, Permitted::default(), &Growatt, None).expect("accepted");
         let change = changes.first().expect("one change");
         assert_eq!(change.key, "restart");
         assert_eq!(change.register.map(Register::number), Some(32));
@@ -525,7 +533,7 @@ mod tests {
         // It is not published as an entity, so nothing in Home Assistant offers it — but a retained command
         // on the broker, a hand-published one, or a later catalogue change must not get through. What it
         // costs is a device off the network until somebody re-provisions it over Bluetooth, in person.
-        let refused = Change::from_payload(br#"{"factory_reset": 1}"#, Permitted::default(), &Growatt);
+        let refused = Change::from_payload(br#"{"factory_reset": 1}"#, Permitted::default(), &Growatt, None);
         assert_eq!(
             refused,
             Err(CommandError::Refused {
@@ -543,6 +551,7 @@ mod tests {
                 ..Permitted::default()
             },
             &Growatt,
+            None,
         );
         assert!(refused.is_err(), "a restart got through with writes refused");
     }
@@ -551,17 +560,32 @@ mod tests {
     fn a_supplied_reading_carries_its_value_for_the_log() {
         // These registers answer no read-back, so the log line is the only record of what the device was
         // told. Without this the log says a reading was sent and not which one.
-        let changes = Change::from_payload(br#"{"supplied_meter_reading": 250}"#, Permitted::default(), &Growatt)
-            .expect("accepted");
+        let changes = Change::from_payload(
+            br#"{"supplied_meter_reading": 250}"#,
+            Permitted::default(),
+            &Growatt,
+            None,
+        )
+        .expect("accepted");
         assert_eq!(changes[0].requested.as_deref(), Some("250 W"));
         assert_eq!(changes[0].delivery, Delivery::FireAndForget);
 
-        let export = Change::from_payload(br#"{"supplied_meter_reading": -400}"#, Permitted::default(), &Growatt)
-            .expect("accepted");
+        let export = Change::from_payload(
+            br#"{"supplied_meter_reading": -400}"#,
+            Permitted::default(),
+            &Growatt,
+            None,
+        )
+        .expect("accepted");
         assert_eq!(export[0].requested.as_deref(), Some("-400 W"));
 
-        let withdraw = Change::from_payload(br#"{"withdraw_meter_reading": 1}"#, Permitted::default(), &Growatt)
-            .expect("accepted");
+        let withdraw = Change::from_payload(
+            br#"{"withdraw_meter_reading": 1}"#,
+            Permitted::default(),
+            &Growatt,
+            None,
+        )
+        .expect("accepted");
         assert_eq!(withdraw[0].requested.as_deref(), Some("withdrawn"));
     }
 
@@ -574,7 +598,7 @@ mod tests {
             &br#"{"pair_lora_accessory": "PRESS"}"#[..],
             &br#"{"pair_lora_accessory": null}"#[..],
         ] {
-            let changes = Change::from_payload(payload, Permitted::default(), &Growatt).expect("accepted");
+            let changes = Change::from_payload(payload, Permitted::default(), &Growatt, None).expect("accepted");
             assert_eq!(changes[0].command, Command::PairLoraAccessory);
             assert_eq!(changes[0].register, None);
             assert_eq!(changes[0].delivery, Delivery::FireAndForget);
@@ -592,14 +616,15 @@ mod tests {
                 power_plus: false,
             },
             &Growatt,
+            None,
         );
         assert!(matches!(refused, Err(CommandError::Refused { .. })));
     }
 
     #[test]
     fn a_setting_needs_no_remembered_value_because_the_read_back_carries_it() {
-        let changes =
-            Change::from_payload(br#"{"slot1_output_power": 300}"#, Permitted::default(), &Growatt).expect("accepted");
+        let changes = Change::from_payload(br#"{"slot1_output_power": 300}"#, Permitted::default(), &Growatt, None)
+            .expect("accepted");
         assert_eq!(changes[0].requested, None);
         assert_eq!(changes[0].delivery, Delivery::Confirmed);
     }
@@ -613,13 +638,16 @@ mod tests {
             ..crate::homeassistant::entity::Catalogue::default()
         };
         for entity in catalogue
-            .entities(&Growatt)
+            .entities(&Growatt, None)
             .iter()
             .filter(|entity| entity.is_writable())
         {
             // Either kind: a holding-register setting, or a config-space action. Both are commandable and
             // they resolve by different routes, so checking only the first would fail a published button.
-            let setting = Growatt.settings(9).into_iter().any(|entry| entry.name() == entity.key);
+            let setting = Growatt
+                .settings(None, 9)
+                .into_iter()
+                .any(|entry| entry.name() == entity.key);
             let action = Growatt
                 .writable_config()
                 .into_iter()

@@ -12,17 +12,17 @@ use crate::growatt::v7::decode::{Telemetry as DecodedTelemetry, WriteAck as Deco
 use crate::growatt::v7::frame::{Frame, MessageType};
 use crate::growatt::v7::identity::Identity as DecodedIdentity;
 use crate::growatt::v7::network::Entry;
-use crate::growatt::v7::registers::{ACCESSORY_LIST, Role};
+use crate::growatt::v7::registers::{ACCESSORY_LIST, Map, Role};
 
-/// Read one frame and tell `to` what it says.
-pub fn report(frame: &Frame, to: &mut dyn Sink) {
+/// Read one frame from a device answering `map`, and tell `to` what it says.
+pub fn report(frame: &Frame, map: Map, to: &mut dyn Sink) {
     let kind = frame.message_type();
     match kind {
         MessageType::Telemetry | MessageType::BufferedTelemetry => {
             // Buffered records are samples the device took earlier and held until it could reach a server
             // — observed 68 minutes stale — so whoever is told has to be able to tell them apart.
             let buffered = matches!(kind, MessageType::BufferedTelemetry);
-            match DecodedTelemetry::from_frame(frame) {
+            match DecodedTelemetry::decode(frame, map) {
                 Ok(telemetry) => to.telemetry(&Telemetry {
                     at: telemetry.timestamp,
                     readings: &telemetry.readings,

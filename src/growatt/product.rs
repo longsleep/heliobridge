@@ -22,15 +22,16 @@
 //!
 //! One firmware serves several products: the image a NEXA is offered names itself `noah2000`, and the
 //! firmware's compiled-in default for this very field is the NOAH's code. So the transport, framing,
-//! integrity check and function codes are shared, and the **settings registers agree across the family** —
-//! but the telemetry register maps do not. A register that reports a heater on one product reports
-//! household load on another.
+//! integrity check and function codes are shared, and most registers mean the same on every product — but
+//! not all: register 2 is a fault word on the NEXA and the DC output power on the NOAH, which has no
+//! inverter, and the NEXA's grid, off-grid and inverter registers have no counterpart there.
 //!
-//! This type is therefore the hook a per-product telemetry map would hang from. It does not select one
-//! yet: only the NEXA map exists, and inventing a second from a third-party table without hardware to
-//! check it against would be a worse outcome than a wrong label. What it does today is stop the device
-//! page claiming to be something it is not, make the product visible in a log, and choose which of the
-//! power flows the telemetry carries are measured rather than presented (F188).
+//! This type is therefore what selects a device's register [`Map`]: which readings its telemetry carries,
+//! which settings it holds and accepts, and how its output can be steered. It also names the device, makes
+//! the product visible in a log, and chooses which power flows are measured rather than presented (F188).
+//!
+//! A product with a map of its own — a NEO, an ASTRA — is a variant here, a [`Map`] of its own, and its
+//! entries in the register tables.
 //!
 //! # On unrecognised codes
 //!
@@ -39,8 +40,9 @@
 //! leave a device unserved — the frames decode the same way regardless. Callers present it as the vendor
 //! name alone.
 
-use crate::driver::catalogue::PowerFlows;
+use crate::driver::catalogue::{PowerFlows, Targeting};
 use crate::growatt::catalogue::{NEXA_FLOWS, NOAH_FLOWS};
+use crate::growatt::v7::registers::{self, Map};
 
 /// Declare the product table once, and generate everything that has to agree with it.
 ///
@@ -107,6 +109,9 @@ products! {
 }
 
 impl Product {
+    /// One device type per distinct register map, for a caller that has to cover every product's catalogue.
+    pub const CATALOGUED: &'static [&'static str] = &["72", "61"];
+
     /// Identify a product from an identity report's `device_type` value.
     ///
     /// The value is decimal text, as every configuration value is, and `None` is a report that has not
@@ -118,13 +123,25 @@ impl Product {
             .map_or(Self::Unrecognised, Self::from_type_code)
     }
 
+    /// The register map the product's sub-MCU answers.
+    ///
+    /// A product this build has not been taught, or one not yet identified, is read with the NEXA's — the
+    /// map the family was first read from, and the behaviour every release before this one had. Its readings
+    /// may then be mislabelled, which [`Self::telemetry_map_matches`] lets a caller say.
+    pub const fn map(self) -> Map {
+        match self {
+            Self::Noah2000 => Map::Noah,
+            Self::Nexa2000 | Self::Aura5000 | Self::Veta2200 | Self::Unrecognised => Map::Nexa,
+        }
+    }
+
     /// Whether this bridge's telemetry register map was written for this product.
     ///
     /// False does not mean unusable: the settings registers agree across the family, and most telemetry
     /// registers carry the same quantity. It means individual readings may be mislabelled, which is worth
     /// saying once in a log rather than never.
     pub const fn telemetry_map_matches(self) -> bool {
-        matches!(self, Self::Nexa2000)
+        matches!(self, Self::Nexa2000 | Self::Noah2000)
     }
 
     /// What this product measures of its power flows, beyond what its controller presents.
@@ -142,6 +159,35 @@ impl Product {
             },
         }
     }
+
+    /// How the product's output is held at a target through the meter reading.
+    ///
+    /// The same loop on both: a slot in smart self-use, regulating from a reading heliobridge supplies. They
+    /// differ in what the NOAH lacks. It has no inverter, so it cannot charge from the grid — no target below
+    /// zero — and its output is its own reading, register 2, where the NEXA's comes from its power flows.
+    pub const fn targeting(self) -> Targeting {
+        let shared = Targeting {
+            regulating: registers::SMART_SELF_USE,
+            own: registers::TARGET_OUTPUT,
+            labels: registers::WORK_MODE_LABELS_WITH_TARGET,
+            mode_in_effect: registers::WORK_MODE,
+            reading_live: registers::METER_CONNECTED,
+            grid_charging: Some(registers::GRID_POWER_ALLOWED),
+            charge_consent: Some(registers::AC_COUPLE_ENABLED),
+            draw_ceiling: registers::GRID_DRAW_CEILING,
+            output: None,
+        };
+        match self.map() {
+            Map::Nexa => shared,
+            Map::Noah => Targeting {
+                grid_charging: None,
+                charge_consent: None,
+                draw_ceiling: 0,
+                output: Some(registers::OUTPUT_POWER),
+                ..shared
+            },
+        }
+    }
 }
 
 impl core::fmt::Display for Product {
@@ -153,6 +199,7 @@ impl core::fmt::Display for Product {
 #[cfg(test)]
 mod tests {
     use super::Product;
+    use crate::growatt::v7::registers::Map;
 
     #[test]
     fn known_codes_are_identified() {
@@ -206,11 +253,17 @@ mod tests {
     }
 
     #[test]
-    fn only_the_written_for_product_claims_a_matching_map() {
+    fn only_a_catalogued_product_claims_a_matching_map() {
         assert!(Product::Nexa2000.telemetry_map_matches());
-        assert!(!Product::Noah2000.telemetry_map_matches());
+        assert!(Product::Noah2000.telemetry_map_matches());
         assert!(!Product::Aura5000.telemetry_map_matches());
         assert!(!Product::Unrecognised.telemetry_map_matches());
+        // Every catalogued code names a product with a map of its own; the rest fall back to the NEXA's.
+        for code in Product::CATALOGUED {
+            assert!(Product::reported(Some(code)).telemetry_map_matches(), "{code}");
+        }
+        assert_eq!(Product::reported(Some("61")).map(), Map::Noah);
+        assert_eq!(Product::reported(Some("83")).map(), Map::Nexa);
     }
 
     #[test]

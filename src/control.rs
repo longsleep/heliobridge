@@ -339,6 +339,16 @@ pub struct IdentityView {
     pub reported: Vec<u16>,
 }
 
+impl IdentityView {
+    /// The product the device named itself as: its `device_type` entry, as reported.
+    pub fn device_type(&self) -> Option<&str> {
+        self.entries
+            .iter()
+            .find(|entry| entry.name.as_deref() == Some("device_type"))
+            .map(|entry| entry.value.as_str())
+    }
+}
+
 /// What an accessory the device polls last reported about itself.
 ///
 /// From the accessory's own telemetry frame, which is the **only** place two of these appear. `access` is
@@ -783,6 +793,15 @@ pub struct SessionHandle {
 }
 
 impl SessionHandle {
+    /// The product the device named itself as, once its identity report has arrived.
+    pub fn device_type(&self) -> Option<String> {
+        self.identity
+            .borrow()
+            .as_ref()
+            .and_then(IdentityView::device_type)
+            .map(str::to_owned)
+    }
+
     /// Hand an action to the session and wait for what the device did.
     ///
     /// The one path from any interface to the device, so a write from Home Assistant gets the same read-back
@@ -1347,12 +1366,14 @@ struct Setting {
     register: Register,
 }
 
-impl<D: Catalogue> FromRequestParts<ApiState<D>> for Setting {
+impl<D: Catalogue + Send + Sync + 'static> FromRequestParts<ApiState<D>> for Setting {
     type Rejection = Rejection;
 
     async fn from_request_parts(parts: &mut Parts, state: &ApiState<D>) -> Result<Self, Self::Rejection> {
+        // Resolved against the device's own map: the same name is a different register on another product.
+        let Session { handle, .. } = Session::from_request_parts(parts, state).await?;
         let key = path_param(parts, "key").await?;
-        let register = resolve(state.driver.as_ref(), &key)
+        let register = resolve(state.driver.as_ref(), handle.device_type().as_deref(), &key)
             .ok_or_else(|| Rejection::new(StatusCode::NOT_FOUND, format!("unknown setting {key:?}")))?;
         Ok(Self { register })
     }
@@ -1492,9 +1513,12 @@ impl Api {
     /// The settings as published: a slot in `target_output` shows that mode, and each such slot's target is
     /// listed with register 0, since it is heliobridge's rather than the device's.
     fn settings_view<D: Catalogue>(state: &ApiState<D>, device: &str, handle: &SessionHandle) -> Vec<SettingView> {
-        let mut views = state
-            .targets
-            .overlay(state.driver.as_ref(), device, &handle.settings.borrow());
+        let mut views = state.targets.overlay(
+            state.driver.as_ref(),
+            handle.device_type().as_deref(),
+            device,
+            &handle.settings.borrow(),
+        );
         views.extend(state.targets.target_views(device));
         views
     }
@@ -1514,7 +1538,7 @@ impl Api {
         if let Some(view) = views.iter().find(|view| view.name == key) {
             return axum::Json(view.clone()).into_response();
         }
-        let Some(register) = resolve(state.driver.as_ref(), &key) else {
+        let Some(register) = resolve(state.driver.as_ref(), handle.device_type().as_deref(), &key) else {
             return problem(StatusCode::NOT_FOUND, &format!("unknown setting {key:?}"));
         };
         let found = views.into_iter().find(|view| view.register == register.number());
@@ -1546,7 +1570,13 @@ impl Api {
             WriteValue::Signed(signed) => serde_json::Value::from(*signed),
             WriteValue::Text(text) => serde_json::Value::from(text.as_str()),
         };
-        let release = match state.targets.claim(state.driver.as_ref(), &device, &key, &given) {
+        let release = match state.targets.claim(
+            state.driver.as_ref(),
+            handle.device_type().as_deref(),
+            &device,
+            &key,
+            &given,
+        ) {
             Claim::Pass => None,
             Claim::Release(slot) => Some(slot),
             Claim::Engage(slot) => {
@@ -1578,12 +1608,16 @@ impl Api {
             Claim::Refuse(reason) => return problem(StatusCode::CONFLICT, &reason),
         };
 
-        let Some(register) = resolve(state.driver.as_ref(), &key) else {
+        let device_type = handle.device_type();
+        let Some(register) = resolve(state.driver.as_ref(), device_type.as_deref(), &key) else {
             return problem(StatusCode::NOT_FOUND, &format!("unknown setting {key:?}"));
         };
         // A register addressed by number has no catalogue entry and so no shape; a raw value is the only
         // thing that could be meant for it anyway.
-        let shape = state.driver.setting(register).map(|entry| SettingInfo::shape(&entry));
+        let shape = state
+            .driver
+            .setting(device_type.as_deref(), register)
+            .map(|entry| SettingInfo::shape(&entry));
         let value = match body.value {
             WriteValue::Raw(raw) => raw,
             WriteValue::Signed(signed) => {
@@ -2666,15 +2700,15 @@ fn answer(result: Result<Outcome, RequestError>) -> Response {
     }
 }
 
-/// Accept either a field name or a register number.
+/// Accept either a field name or a register number, for a device reporting `device_type`.
 ///
 /// Names are what the specification uses and what a person will type; numbers are what the protocol uses
-/// and what a script may already hold.
-fn resolve<D: Catalogue>(driver: &D, key: &str) -> Option<Register> {
+/// and what a script may already hold. A name resolves in the device's own map, where products differ.
+fn resolve<D: Catalogue>(driver: &D, device_type: Option<&str>, key: &str) -> Option<Register> {
     if let Ok(number) = key.parse::<u16>() {
         return Some(Register(number));
     }
-    driver.setting_named(key).map(|entry| entry.register())
+    driver.setting_named(device_type, key).map(|entry| entry.register())
 }
 
 /// A JSON error body, so a script does not have to parse prose.
@@ -2834,15 +2868,29 @@ mod tests {
     #[test]
     fn settings_resolve_by_name_or_number() {
         // Against the real catalogue: the point of the test is that names resolve, not that a stub does.
-        assert_eq!(resolve(&Growatt, "slot1_output_power"), Some(Register(257)));
-        assert_eq!(resolve(&Growatt, "grid_power_allowed"), Some(Register(326)));
-        assert_eq!(resolve(&Growatt, "326"), Some(Register(326)));
+        assert_eq!(resolve(&Growatt, None, "slot1_output_power"), Some(Register(257)));
+        assert_eq!(resolve(&Growatt, None, "grid_power_allowed"), Some(Register(326)));
+        assert_eq!(resolve(&Growatt, None, "326"), Some(Register(326)));
         // A number is taken at face value even if undocumented; the encoder decides whether it may be
         // written, and reading anything is harmless.
-        assert_eq!(resolve(&Growatt, "321"), Some(Register(321)));
-        assert_eq!(resolve(&Growatt, "nonsense"), None);
+        assert_eq!(resolve(&Growatt, None, "321"), Some(Register(321)));
+        assert_eq!(resolve(&Growatt, None, "nonsense"), None);
         // Slots beyond the first resolve too, so a nine-slot install is addressable.
-        assert_eq!(resolve(&Growatt, "slot9_output_power"), Some(Register(297)));
+        assert_eq!(resolve(&Growatt, None, "slot9_output_power"), Some(Register(297)));
+    }
+
+    #[test]
+    fn a_name_resolves_in_the_devices_own_map() {
+        // The same setting lives at another register on a NOAH, and one the NOAH lacks names nothing there.
+        assert_eq!(
+            resolve(&Growatt, Some("72"), "default_output_power"),
+            Some(Register(322))
+        );
+        assert_eq!(
+            resolve(&Growatt, Some("61"), "default_output_power"),
+            Some(Register(252))
+        );
+        assert_eq!(resolve(&Growatt, Some("61"), "off_grid_mode"), None);
     }
 
     #[test]
@@ -3052,7 +3100,7 @@ mod tests {
 
     #[test]
     fn a_matching_read_back_confirms() {
-        let outcome = Outcome::read_back(&Growatt.describe(Register(257)), Some(Raw(100)), Raw(100));
+        let outcome = Outcome::read_back(&Growatt.describe(None, Register(257)), Some(Raw(100)), Raw(100));
         assert!(outcome.confirmed);
         assert_eq!(outcome.requested, Some(100));
         assert_eq!(outcome.stored, Some(100));
@@ -3064,7 +3112,7 @@ mod tests {
     #[test]
     fn a_clamped_write_is_reported_not_hidden() {
         // The case this whole read-back exists for: 1000 W stored as 800 because power_plus is clear.
-        let outcome = Outcome::read_back(&Growatt.describe(Register(322)), Some(Raw(1000)), Raw(800));
+        let outcome = Outcome::read_back(&Growatt.describe(None, Register(322)), Some(Raw(1000)), Raw(800));
         assert!(!outcome.confirmed);
         assert_eq!(outcome.requested, Some(1000));
         assert_eq!(outcome.stored, Some(800));
@@ -3073,7 +3121,7 @@ mod tests {
     #[test]
     fn learning_a_value_nobody_requested_counts_as_success() {
         // Reading 322 after toggling power_plus: no expected value, only a stale one to replace.
-        let outcome = Outcome::read_back(&Growatt.describe(Register(322)), None, Raw(800));
+        let outcome = Outcome::read_back(&Growatt.describe(None, Register(322)), None, Raw(800));
         assert!(outcome.confirmed);
         assert_eq!(outcome.requested, None);
         assert_eq!(outcome.stored, Some(800));
@@ -3091,7 +3139,7 @@ mod tests {
 
     #[test]
     fn an_unanswered_read_back_is_an_error_not_a_confirmation() {
-        let outcome = Outcome::timed_out(&Growatt.describe(Register(257)), Some(Raw(100)));
+        let outcome = Outcome::timed_out(&Growatt.describe(None, Register(257)), Some(Raw(100)));
         assert!(!outcome.confirmed);
         assert!(outcome.stored.is_none());
         assert!(outcome.error.is_some());
@@ -3100,27 +3148,27 @@ mod tests {
     #[test]
     fn a_setting_view_renders_by_domain() {
         let flag = Growatt
-            .setting(Register(326))
+            .setting(None, Register(326))
             .map(|entry| SettingView::new(&entry, Raw(1)))
             .expect("documented");
         assert_eq!(flag.name, "grid_power_allowed");
         assert_eq!(flag.value, "1");
 
         let time = Growatt
-            .setting(Register(254))
+            .setting(None, Register(254))
             .map(|entry| SettingView::new(&entry, Raw(0x173B)))
             .expect("documented");
         assert_eq!(time.value, "23:59");
 
         let mode = Growatt
-            .setting(Register(256))
+            .setting(None, Register(256))
             .map(|entry| SettingView::new(&entry, Raw(2)))
             .expect("documented");
         assert_eq!(mode.value, "smart_self_use");
 
         assert_eq!(
             Growatt
-                .setting(Register(257))
+                .setting(None, Register(257))
                 .map(|entry| SettingView::new(&entry, Raw(100)))
                 .map(|view| view.unit),
             Some("W")
@@ -3129,7 +3177,7 @@ mod tests {
         // Undocumented registers have nothing to show.
         assert!(
             Growatt
-                .setting(Register(321))
+                .setting(None, Register(321))
                 .map(|entry| SettingView::new(&entry, Raw(0)))
                 .is_none()
         );
@@ -3138,7 +3186,7 @@ mod tests {
     #[test]
     fn outcomes_serialise_for_a_script_to_read() {
         let json = serde_json::to_string(&Outcome::read_back(
-            &Growatt.describe(Register(257)),
+            &Growatt.describe(None, Register(257)),
             Some(Raw(100)),
             Raw(100),
         ))

@@ -8,17 +8,18 @@ use snafu::OptionExt as _;
 
 use crate::driver::commands::{Command as Asked, Outgoing};
 use crate::growatt::v7::encode::{Command, EncodeError, NotWritableConfigSnafu, WritableConfig};
+use crate::growatt::v7::registers::Map;
 use crate::growatt::v7::{lora, meter, network};
 use crate::mqtt::QoS;
 
-/// Prepare one command for `device_id`.
+/// Prepare one command for `device_id`, a device answering `map`.
 ///
 /// # Errors
 ///
-/// [`EncodeError`] if the command cannot be expressed: an unwritable register, a value out of range, a
-/// config field absent from the allowlist.
-pub fn prepare(device_id: &str, asked: &Asked) -> Result<Outgoing, EncodeError> {
-    let command = translate(asked)?;
+/// [`EncodeError`] if the command cannot be expressed: a register `map` does not make writable, a value out
+/// of range, a config field absent from the allowlist.
+pub fn prepare(device_id: &str, map: Map, asked: &Asked) -> Result<Outgoing, EncodeError> {
+    let command = translate(map, asked)?;
     let frame = command.to_frame(device_id)?;
 
     Ok(Outgoing {
@@ -41,12 +42,12 @@ pub fn prepare(device_id: &str, asked: &Asked) -> Result<Outgoing, EncodeError> 
 }
 
 /// What the server asked for, in this generation's terms.
-fn translate(asked: &Asked) -> Result<Command, EncodeError> {
+fn translate(map: Map, asked: &Asked) -> Result<Command, EncodeError> {
     match asked {
-        // `set` rather than `write`: it is the one that reproduces the vendor's composite writes, so
-        // `default_output_power` goes out as the `321..322` range the vendor server sends and a schedule
-        // slot as all five of its registers.
-        Asked::Set { register, value } => Command::set(*register, *value),
+        // `set` rather than `write`: it is the one that reproduces the vendor's composite writes, so the
+        // NEXA's `default_output_power` goes out as the `321..322` range the vendor server sends and a
+        // schedule slot as all five of its registers.
+        Asked::Set { register, value } => Command::set(map, *register, *value),
         Asked::Read { register } => Ok(Command::read(*register)),
         Asked::ReadConfig { registers } => Ok(Command::read_config_many(registers)),
         Asked::WriteConfig { register, value } => {
