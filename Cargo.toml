@@ -1,6 +1,6 @@
 [package]
 name = "heliobridge"
-version = "0.11.0"
+version = "0.12.0"
 edition = "2024"
 rust-version = "1.97"
 description = "Local MQTT bridge for the Growatt NEXA 2000 and NOAH 2000 — Home Assistant without the cloud"
