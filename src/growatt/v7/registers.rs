@@ -377,16 +377,25 @@ pub const INPUT_REGISTERS: &[InputRegister] = {
         // these PACK1..4_FAULT. Both read 0 on a healthy three-pack stack.
         Entry::int(31, "battery1_alarm", Vendor),
         Entry::int(32, "battery1_protection", Vendor),
+        // The serial of the pack in each expansion slot, sixteen ASCII characters, NUL where the slot is
+        // empty. A slot is not a pack: the base unit's BMS gives expansion packs slots 2–4 in the order it
+        // hears them, again at every start-up and whenever one drops off its bus, so the serial is what says
+        // which pack a block describes. Read out of the PD (F190) and seen on a three-pack unit for slots
+        // 2 and 3; slot 4 follows the pattern. Pack 1's block has none: slot 1 is always the base unit's
+        // own pack.
+        Entry::text(33, "battery2_serial", 8, Observed),
         Entry::float(41, "battery2_soc", Percent, Scaling::UNIT, Observed),
         // The per-pack block repeats every 12 registers, so the temperature of pack n sits one past its
         // state of charge. Seen on a three-pack unit for packs 2 and 3; pack 4's follows the pattern.
         Entry::float(42, "battery2_temp", Celsius, Scaling::KELVIN_TENTHS, Observed),
         Entry::int(43, "battery2_alarm", Vendor),
         Entry::int(44, "battery2_protection", Vendor),
+        Entry::text(45, "battery3_serial", 8, Observed),
         Entry::float(53, "battery3_soc", Percent, Scaling::UNIT, Observed),
         Entry::float(54, "battery3_temp", Celsius, Scaling::KELVIN_TENTHS, Observed),
         Entry::int(55, "battery3_alarm", Vendor),
         Entry::int(56, "battery3_protection", Vendor),
+        Entry::text(57, "battery4_serial", 8, Vendor),
         Entry::float(65, "battery4_soc", Percent, Scaling::UNIT, Observed),
         Entry::float(66, "battery4_temp", Celsius, Scaling::KELVIN_TENTHS, Inferred),
         Entry::int(67, "battery4_alarm", Vendor),

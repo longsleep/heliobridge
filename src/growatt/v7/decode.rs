@@ -568,17 +568,21 @@ impl<'a> InputBlock<'a> {
         INPUT_REGISTERS.iter().filter_map(move |entry| block.read(entry))
     }
 
-    /// Check that any text fields hold printable ASCII.
+    /// Check that the device's serial holds printable ASCII.
     ///
     /// Separate from decoding because a non-ASCII serial is a reason to distrust the frame, while a
     /// caller reading one numeric register has no reason to care.
+    ///
+    /// Only the unit's own serial, not the expansion packs'. Those are another pack's, relayed through the
+    /// base unit's BMS with nothing checking them on the way, and refusing the whole frame over one would
+    /// throw away every other reading in it.
     ///
     /// # Errors
     ///
     /// Returns [`DecodeError::NotAscii`] naming the first text field that is not printable ASCII.
     pub fn validate_text(self) -> Result<(), DecodeError> {
         for entry in INPUT_REGISTERS {
-            if !matches!(entry.kind, Kind::Text { .. }) {
+            if !matches!(entry.kind, Kind::Text { .. }) || !entry.name.starts_with("serial_number") {
                 continue;
             }
             if let Some(Reading {
@@ -769,6 +773,35 @@ mod tests {
         let decoded = Telemetry::from_frame(&frame).expect("decode");
         assert!(decoded.timestamp.is_none());
         assert_eq!(decoded.record_marker, RECORD_MARKER_TELEMETRY);
+    }
+
+    #[test]
+    fn a_garbled_pack_serial_costs_that_serial_and_not_the_frame() {
+        use crate::growatt::v7::frame::BODY_OFFSET;
+        use crate::growatt::v7::registers::InputRegister;
+        use crate::model::Value;
+
+        let at = |register: u16| InputRegister::offset_of(Register(register)) - BODY_OFFSET;
+        let mut body = vec![0u8; 547];
+        body[RECORD_MARKER_OFFSET_IN_BODY] = RECORD_MARKER_TELEMETRY;
+        body[at(33)..at(33) + 16].copy_from_slice(b"0EXAMPLEPACK0002");
+        body[at(45)..at(45) + 16].copy_from_slice(&[0xff; 16]);
+        body[at(41)..at(41) + 2].copy_from_slice(&61u16.to_be_bytes());
+        let frame = Frame::new(MessageType::Telemetry, "0EXAMPLE00000001", &body).expect("build");
+
+        let decoded = Telemetry::from_frame(&frame).expect("one pack's serial does not void the frame");
+        let value = |name: &str| {
+            decoded
+                .readings
+                .iter()
+                .find(|reading| reading.name == name)
+                .map(|reading| reading.value.clone())
+        };
+        assert_eq!(
+            value("battery2_serial"),
+            Some(Value::Text("0EXAMPLEPACK0002".to_owned()))
+        );
+        assert_eq!(value("battery2_soc"), Some(Value::Float(61.0)));
     }
 
     /// Offset of the record marker relative to the start of the body, i.e. 74 − 38.
