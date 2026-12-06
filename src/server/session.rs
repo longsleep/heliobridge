@@ -1445,7 +1445,14 @@ where
                 self.enqueue_verification(register, None, Some(reply));
             }
             ControlAction::Apply(command) => {
-                let verify = self.transmit(&command).await?;
+                let verify = match self.transmit(&command).await {
+                    Ok(verify) => verify,
+                    Err(SessionError::Encode { source }) => {
+                        self.refuse(&command, reply, source.as_ref());
+                        return self.send_pending_read().await;
+                    }
+                    Err(error) => return Err(error),
+                };
 
                 if verify.is_empty() {
                     // Nothing to read back — a read or a time push. Answer immediately so the caller is not
@@ -1469,23 +1476,42 @@ where
                 // No read-back, and none possible: this is the config space, where a write draws no
                 // acknowledgement and the read that would confirm one has never been seen on the wire.
                 // Answering as soon as it is transmitted is the honest maximum.
-                let sent = self.transmit(&command).await;
-                // The catalogue names the field so the answer says `restart` rather than `register 32`.
-                let field = match &command {
-                    Command::WriteConfig { register, .. } => self.driver.config(*register),
-                    Command::ReadConfig { registers } => registers.first().and_then(|r| self.driver.config(*r)),
-                    _ => None,
-                };
-                let outcome = match &sent {
-                    Ok(_) => Outcome::sent(&command, field.as_ref()),
-                    Err(error) => Outcome::not_sent(&command, field.as_ref(), &error.to_string()),
-                };
-                drop(reply.send(outcome));
-                sent?;
+                match self.transmit(&command).await {
+                    Ok(_) => {
+                        let field = self.config_field(&command);
+                        drop(reply.send(Outcome::sent(&command, field.as_ref())));
+                    }
+                    Err(SessionError::Encode { source }) => self.refuse(&command, reply, source.as_ref()),
+                    Err(error) => {
+                        let field = self.config_field(&command);
+                        drop(reply.send(Outcome::not_sent(&command, field.as_ref(), &error.to_string())));
+                        return Err(error);
+                    }
+                }
             }
         }
 
         self.send_pending_read().await
+    }
+
+    /// Answer a command the driver would not express, and go on serving the device.
+    ///
+    /// The refusal is the caller's — an unwritable register, a value out of range — and says nothing about
+    /// the connection, so ending the session over it would cost every other client the device until it
+    /// reconnects.
+    fn refuse(&self, command: &Command, reply: oneshot::Sender<Outcome>, error: &(dyn core::error::Error + 'static)) {
+        tracing::warn!(%error, "refused a command the driver would not send");
+        let field = self.config_field(command);
+        drop(reply.send(Outcome::refused(command, field.as_ref(), &error.to_string())));
+    }
+
+    /// The config field a command addresses, so an answer says `restart` rather than `register 32`.
+    fn config_field(&self, command: &Command) -> Option<D::ConfigField> {
+        match command {
+            Command::WriteConfig { register, .. } => self.driver.config(*register),
+            Command::ReadConfig { registers } => registers.first().and_then(|r| self.driver.config(*r)),
+            _ => None,
+        }
     }
 
     /// Queue a register to be read back, ahead of any startup resync still in progress.
@@ -2149,6 +2175,39 @@ mod tests {
         let mut replies = Vec::new();
         client.read_to_end(&mut replies).await.expect("read replies");
         packets(&replies)
+    }
+
+    /// A write the driver will not express is the caller's mistake: answered as refused, and the session
+    /// goes on. Ending it instead cost the device its connection over a typo in a request.
+    #[tokio::test]
+    async fn a_refused_write_is_answered_and_the_session_carries_on() {
+        use crate::control::{Action, Request};
+        use crate::driver::commands::Command;
+
+        let (_client, server) = tokio::io::duplex(64 * 1024);
+        let mut session = Session::new(server, Arc::new(Growatt));
+        session.device_id = Some(SERIAL.to_owned());
+
+        // charge_limit_upper accepts 70..=100.
+        let (reply, answered) = tokio::sync::oneshot::channel();
+        let request = Request {
+            action: Action::Apply(Command::Set {
+                register: Register(250),
+                value: 101,
+            }),
+            reply,
+        };
+        session
+            .handle_control(request)
+            .await
+            .expect("a refusal does not end the session");
+
+        let outcome = answered.await.expect("answered");
+        assert!(outcome.refused && !outcome.confirmed, "{outcome:?}");
+        assert!(
+            outcome.error.as_deref().is_some_and(|error| error.contains("70..=100")),
+            "{outcome:?}"
+        );
     }
 
     /// A read must not be in flight while a write of ours is unacknowledged: the device keeps one slot for
