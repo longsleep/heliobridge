@@ -5,8 +5,8 @@
 [![Container](https://img.shields.io/badge/ghcr.io-heliobridge-blue?logo=docker)](https://github.com/longsleep/heliobridge/pkgs/container/heliobridge)
 [![License](https://img.shields.io/github/license/longsleep/heliobridge)](LICENSE)
 
-A local MQTT server for the **Growatt Nexa 2000** balcony storage system: run it instead of the
-vendor cloud, and keep the device working on your own network.
+A local MQTT server for the **Growatt Nexa 2000** balcony storage system, and its DC-coupled sibling the
+**NOAH 2000**: run it instead of the vendor cloud, and keep the device working on your own network.
 
 > **A personal weekend project, built with heavy AI assistance.** It runs against exactly one device
 > — the author's — on a home network, and it is written to be honest about what has actually been
@@ -92,6 +92,22 @@ override to the device — a destination NAT rule matching its address, or a per
 server; or set `HELIOBRIDGE_CLOUD_RESOLVER` so the relay asks other name servers. The last is the one for
 Home Assistant OS, where apps share the system's DNS. The cloud's certificate is checked either way, so a
 wrong answer from a resolver can fail the connection but never make the relay trust another server.
+
+## Products
+
+The device names its product in the identity report it sends a few seconds into each session, and that
+choice decides which register map heliobridge reads it with. Until then nothing is read back or announced
+to Home Assistant: the same register means different things on different products.
+
+| Product | Type code | Status |
+|---|---|---|
+| NEXA 2000 | 72 | Developed and verified against the author's device. |
+| NOAH 2000 | 61 | From third-party register tables and owners' reads; never run against hardware here. |
+| anything else | | Read with the NEXA's map. A device page names the product, but what a register means is a guess. |
+
+A further product is one more register map: a `Map` variant, `.only(…)` on the entries that differ, and its
+type code in `Product::CATALOGUED`, `Product::map` and `Product::targeting` — see
+`src/growatt/v7/registers.rs` and `src/growatt/product.rs`.
 
 ## Configuration
 
@@ -292,8 +308,8 @@ figures stay available as **… (reported)**, switched off: they are what the ve
 measured depends on the product: a NOAH 2000 reports no battery measurement, so its Battery power stays the
 device's own figure and it has no Conversion loss. For the
 Energy dashboard, use the device's energy counters (PV energy today, Battery charge energy today, Battery
-discharge energy today), which agree with the measured side. Telemetry is published once the device has
-said which product it is, a few seconds into each session.
+discharge energy today), which agree with the measured side. Telemetry and discovery are published once the
+device has said which product it is, a few seconds into each session.
 
 **On a stack of battery packs, an expansion pack is published by its serial, not by where the device lists
 it.** The device reports each pack in a block of registers, but a block is a slot: the base unit's battery
