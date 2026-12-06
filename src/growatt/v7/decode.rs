@@ -9,11 +9,13 @@ use crate::model::{Raw, Reading, Register, Value};
 /// Absolute offset of the six-octet timestamp.
 pub const TIMESTAMP_OFFSET: usize = 68;
 
-/// Absolute offset of the record-type marker.
-pub const RECORD_MARKER_OFFSET: usize = 74;
-
-/// Record-type marker value carried by telemetry, both `0x04` and `0x50`.
-pub const RECORD_MARKER_TELEMETRY: u8 = 0x02;
+/// Absolute offset of the register block count: how many register blocks follow, each opening with its own
+/// start and end register.
+///
+/// Two in an ordinary telemetry frame (input 0–124 and 250–374), three in the longer frame a later build
+/// sends; three in a settings snapshot. Every register this decoder reads is in the first block, input 0–124,
+/// whose registers start at a fixed offset.
+pub const BLOCK_COUNT_OFFSET: usize = 74;
 
 /// Why a frame could not be decoded.
 ///
@@ -89,8 +91,8 @@ pub struct Telemetry {
     /// The device does send all-zero occasionally, on schedule and with every other field populated.
     /// A receiver must tolerate it and fall back to its own clock.
     pub timestamp: Option<Timestamp>,
-    /// The record-type marker, which classifies the payload independently of the function code.
-    pub record_marker: u8,
+    /// How many register blocks the frame carries.
+    pub block_count: u8,
     /// One entry per documented register found in the frame.
     pub readings: Vec<Reading>,
 }
@@ -656,13 +658,13 @@ impl Telemetry {
             _ => None,
         };
 
-        let record_marker = frame
-            .bytes_at(RECORD_MARKER_OFFSET, 1)
+        let block_count = frame
+            .bytes_at(BLOCK_COUNT_OFFSET, 1)
             .and_then(|b| b.first().copied())
             .context(TruncatedSnafu {
-                field: "record_marker",
-                offset: RECORD_MARKER_OFFSET,
-                end: RECORD_MARKER_OFFSET.saturating_add(1),
+                field: "block_count",
+                offset: BLOCK_COUNT_OFFSET,
+                end: BLOCK_COUNT_OFFSET.saturating_add(1),
                 available: frame.plain().len(),
             })?;
 
@@ -672,7 +674,7 @@ impl Telemetry {
         Ok(Self {
             device_id: frame.device_id().to_owned(),
             timestamp,
-            record_marker,
+            block_count,
             readings: block.iter(map).collect(),
         })
     }
@@ -688,7 +690,7 @@ impl TryFrom<&Frame> for Telemetry {
 
 #[cfg(test)]
 mod tests {
-    use super::{ConfigWrite, FromFrame, RECORD_MARKER_TELEMETRY, Telemetry, Timestamp};
+    use super::{ConfigWrite, FromFrame, Telemetry, Timestamp};
     use crate::growatt::v7::frame::{Frame, MessageType};
     use crate::model::Register;
 
@@ -780,12 +782,10 @@ mod tests {
     fn all_zero_timestamp_becomes_none_rather_than_an_error() {
         // The device really does this: one snapshot in seven arrived with a zero timestamp, on
         // schedule, every other field populated. Rejecting the frame would discard good telemetry.
-        let mut body = vec![0u8; 547];
-        body[RECORD_MARKER_OFFSET_IN_BODY] = RECORD_MARKER_TELEMETRY;
+        let body = vec![0u8; 547];
         let frame = Frame::new(MessageType::Telemetry, "0EXAMPLE00000001", &body).expect("build");
         let decoded = Telemetry::from_frame(&frame).expect("decode");
         assert!(decoded.timestamp.is_none());
-        assert_eq!(decoded.record_marker, RECORD_MARKER_TELEMETRY);
     }
 
     #[test]
@@ -796,7 +796,6 @@ mod tests {
 
         let at = |register: u16| InputRegister::offset_of(Register(register)) - BODY_OFFSET;
         let mut body = vec![0u8; 547];
-        body[RECORD_MARKER_OFFSET_IN_BODY] = RECORD_MARKER_TELEMETRY;
         body[at(33)..at(33) + 16].copy_from_slice(b"0EXAMPLEPACK0002");
         body[at(45)..at(45) + 16].copy_from_slice(&[0xff; 16]);
         body[at(41)..at(41) + 2].copy_from_slice(&61u16.to_be_bytes());
@@ -816,9 +815,6 @@ mod tests {
         );
         assert_eq!(value("battery2_soc"), Some(Value::Float(61.0)));
     }
-
-    /// Offset of the record marker relative to the start of the body, i.e. 74 − 38.
-    const RECORD_MARKER_OFFSET_IN_BODY: usize = 36;
 
     #[test]
     fn a_read_response_decodes_its_register_and_value() {

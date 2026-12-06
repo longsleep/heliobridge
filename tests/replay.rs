@@ -8,7 +8,7 @@
 //! `0EXAMPLE00000001` in all three places a telemetry frame carries it, and the CRC was recomputed so
 //! the frames still validate.
 
-use heliobridge::growatt::v7::decode::{FromFrame, InputBlock, RECORD_MARKER_TELEMETRY, Telemetry};
+use heliobridge::growatt::v7::decode::{FromFrame, InputBlock, Telemetry};
 use heliobridge::growatt::v7::frame::{Frame, MessageType};
 use heliobridge::growatt::v7::registers::{INPUT_REGISTERS, InputRegister, Map};
 use heliobridge::growatt::{Codec, ProtocolVersion, peek_version};
@@ -131,7 +131,8 @@ fn decodes_the_recorded_conditions() {
         let telemetry = Telemetry::from_frame(&frame).unwrap_or_else(|e| panic!("{}: {e}", fixture.file));
 
         assert_eq!(telemetry.device_id, SERIAL, "{}", fixture.file);
-        assert_eq!(telemetry.record_marker, RECORD_MARKER_TELEMETRY, "{}", fixture.file);
+        // Two register blocks in a 585-octet frame: input 0–124, then 250–374.
+        assert_eq!(telemetry.block_count, 2, "{}", fixture.file);
 
         let stamp = telemetry
             .timestamp
@@ -469,8 +470,8 @@ const BUFFERED_REPLAY: &[u8] = include_bytes!("fixtures/telemetry-buffered-repla
 
 #[test]
 fn a_buffered_replay_decodes_as_ordinary_telemetry() {
-    // `0x50` is the same record as `0x04` — same length, same marker, same register block — so one
-    // decoder serves both. A codec that rejected it by message type would be discarding history.
+    // `0x50` is the same record as `0x04` — same length, same register blocks — so one decoder serves both.
+    // A codec that rejected it by message type would be discarding history.
     let frame = Frame::parse(BUFFERED_REPLAY).expect("parse");
     assert_eq!(frame.message_type(), MessageType::BufferedTelemetry);
     assert_eq!(frame.wire_len(), 585);
@@ -478,7 +479,7 @@ fn a_buffered_replay_decodes_as_ordinary_telemetry() {
 
     let telemetry = Telemetry::from_frame(&frame).expect("decode");
     assert_eq!(telemetry.device_id, SERIAL);
-    assert_eq!(telemetry.record_marker, RECORD_MARKER_TELEMETRY);
+    assert_eq!(telemetry.block_count, 2);
     assert!(telemetry.timestamp.is_some_and(Timestamp::is_plausible));
 
     // Same register coverage as a current frame; the fixtures differ in values, not in shape.
