@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.12.0
+
+What changed in heliobridge: https://github.com/longsleep/heliobridge/releases/tag/v0.12.0
+
 ## 0.11.0
 
 What changed in heliobridge: https://github.com/longsleep/heliobridge/releases/tag/v0.11.0

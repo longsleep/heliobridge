@@ -6,7 +6,7 @@
 # `version` is the image tag the Supervisor pulls. The release workflow proposes each bump as a pull request
 # once the image exists; merging it is what releases the app.
 name: Heliobridge
-version: "0.11.0"
+version: "0.12.0"
 slug: heliobridge
 description: Local bridge for Growatt NEXA / NOAH batteries, published to MQTT
 url: https://github.com/longsleep/heliobridge
