@@ -214,6 +214,13 @@ pub struct Strings {
     pub inputs: &'static [VoltAmps],
     /// The voltage from which an input is taken to be delivering.
     pub live_volts: u16,
+    /// The reading that counts the battery packs, where a pack stacked onto the unit can take in PV of its
+    /// own that no input here measures and only the presented reading includes.
+    ///
+    /// With more than one pack, the measurement is the larger of the inputs' sum and the presented reading.
+    /// Only then: on a single unit the presented reading runs a few watts above the inputs for nothing, and
+    /// where it reads zero the inputs stand.
+    pub pack_count: Option<&'static str>,
 }
 
 /// A measured power, and the reading the device's controller presents in its place.
@@ -273,11 +280,14 @@ impl PowerFlows {
         };
         let pv = self.pv.and_then(|flow| {
             let strings = flow.measured;
-            strings
+            let inputs = strings
                 .inputs
                 .iter()
                 .map(|pair| string(strings, pair))
-                .sum::<Option<f64>>()
+                .sum::<Option<f64>>()?;
+            let stacked = strings.pack_count.and_then(&value).is_some_and(|packs| packs >= 2.0);
+            let presented = value(flow.presented).filter(|_| stacked);
+            Some(presented.map_or(inputs, |presented| inputs.max(presented)))
         });
         let battery = self.battery.and_then(|flow| watts(&flow.measured));
         let ac_output = self

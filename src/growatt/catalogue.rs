@@ -223,11 +223,17 @@ const LIVE_VOLTS: u16 = 10;
 ///
 /// The power controller builds register 7 for its app (F188): from the MPPT's own total, zeroed below 25 W
 /// and whenever its output rule fires. The strings carry what the panels deliver, from a string's first watt.
-const fn pv(inputs: &'static [VoltAmps]) -> Flow<Strings> {
+///
+/// Except on a stack, given `pack_count`: an expansion pack with panels of its own reports their PV to the
+/// base unit, which adds it into register 7 and serves it nowhere else (F210, F211). There the larger of the
+/// two stands; across one owner's four hours of a four-pack stack it integrated to the device's lifetime PV
+/// counter, where the strings alone fell 27 % short.
+const fn pv(inputs: &'static [VoltAmps], pack_count: Option<&'static str>) -> Flow<Strings> {
     Flow {
         measured: Strings {
             inputs,
             live_volts: LIVE_VOLTS,
+            pack_count,
         },
         presented: "pv_power_total",
         reported: "pv_power_total_reported",
@@ -244,7 +250,7 @@ const fn pv(inputs: &'static [VoltAmps]) -> Flow<Strings> {
 /// battery's current is zero, so the product stays right. The AC output is the inverter's own figure,
 /// registers 116 and 111 at a tenth of a watt, where register 5 reads zero below 20 W.
 pub const NEXA_FLOWS: PowerFlows = PowerFlows {
-    pv: Some(pv(NEXA_STRINGS)),
+    pv: Some(pv(NEXA_STRINGS, Some("battery_pack_count"))),
     battery: Some(Flow {
         measured: VoltAmps {
             volts: "inverter_input_voltage",
@@ -269,7 +275,7 @@ pub const NEXA_FLOWS: PowerFlows = PowerFlows {
 /// stands. It has no AC output at all: its output is DC to a micro-inverter, register 2 reports it directly,
 /// and there is nothing to displace that with.
 pub const NOAH_FLOWS: PowerFlows = PowerFlows {
-    pv: Some(pv(NOAH_STRINGS)),
+    pv: Some(pv(NOAH_STRINGS, None)),
     battery: None,
     ac_output: None,
 };

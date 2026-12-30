@@ -606,6 +606,64 @@ mod tests {
         assert_eq!(payload.get("conversion_loss"), None);
     }
 
+    /// A NEXA charging from weak sun with its inverter idle, given its pack count and register 7.
+    fn charging(packs: &str, presented_pv: &str) -> TelemetryView {
+        TelemetryView {
+            timestamp: None,
+            readings: vec![
+                reading("battery_pack_count", packs),
+                reading("pv_power_total", presented_pv),
+                reading("battery_charge_power", presented_pv),
+                reading("ac_power", "0"),
+                reading("pv1_voltage", "40.00"),
+                reading("pv1_current", "2.50"),
+                reading("pv2_voltage", "40.00"),
+                reading("pv2_current", "2.00"),
+                reading("pv3_voltage", "45.00"),
+                reading("pv3_current", "0.00"),
+                reading("pv4_voltage", "45.00"),
+                reading("pv4_current", "0.00"),
+                reading("inverter_input_voltage", "53.0"),
+                reading("battery_current", "3.0"),
+                // Drawing 8.5 W from the grid, as a stack's inverter does while not delivering.
+                reading("on_grid_power", "-8.5"),
+                reading("off_grid_power", "0.0"),
+            ],
+        }
+    }
+
+    #[test]
+    fn on_a_stack_pv_includes_what_the_packs_own_panels_deliver() {
+        // The strings make 180 W; register 7 adds 73 W from the expansion packs' own panels, which no register
+        // reports on its own.
+        let payload = published("72", &charging("4", "253"));
+        assert_eq!(payload.get("pv_power_total"), Some(&json!(253.0)));
+        assert_eq!(payload.get("pv_power_total_reported"), Some(&json!(253)));
+        // The battery measurement already carries the packs' charge, so the loss is the stack's own draw:
+        // 253 in, 159 into the cells, 8.5 drawn from the grid.
+        assert_eq!(payload.get("battery_charge_power"), Some(&json!(159.0)));
+        assert_eq!(payload.get("conversion_loss"), Some(&json!(102.5)));
+    }
+
+    #[test]
+    fn a_single_unit_measures_its_strings_even_where_register_7_reads_higher() {
+        let payload = published("72", &charging("1", "253"));
+        assert_eq!(payload.get("pv_power_total"), Some(&json!(180.0)));
+        assert_eq!(payload.get("conversion_loss"), Some(&json!(29.5)));
+    }
+
+    #[test]
+    fn on_a_stack_the_strings_stand_where_register_7_is_zeroed_or_below_them() {
+        assert_eq!(
+            published("72", &charging("4", "0")).get("pv_power_total"),
+            Some(&json!(180.0))
+        );
+        assert_eq!(
+            published("72", &charging("4", "171")).get("pv_power_total"),
+            Some(&json!(180.0))
+        );
+    }
+
     #[test]
     fn a_string_without_panel_voltage_delivers_nothing_whatever_its_current_reads() {
         // A NEXA at night, as read live: the inputs sit at their own bias of a few volts, and one shows a

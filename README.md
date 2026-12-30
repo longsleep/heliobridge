@@ -311,12 +311,13 @@ Energy dashboard, use the device's energy counters (PV energy today, Battery cha
 discharge energy today), which agree with the measured side. Telemetry and discovery are published once the
 device has said which product it is, a few seconds into each session.
 
-**On a stack whose expansion packs have panels of their own, PV power covers the base unit only.** It is
-measured on the base unit's strings, and the device reports no figure for an expansion pack's solar except
-inside its own PV total. So PV power falls short by the packs' solar, and Conversion loss, which subtracts
-battery and AC from it, reads low by the same amount. Use **PV power (reported)** on such a stack until
-heliobridge measures the packs' solar too. Battery power should not be affected: the battery current it is
-taken from is the sum of every pack's own current. That is still to be confirmed on such a stack.
+**On a stack, PV power includes the expansion packs' own panels.** The device reports an expansion pack's
+solar only inside its own PV total, so on a NEXA with more than one pack, PV power is the larger of the
+strings and that total. Across four hours of a four-pack stack, that matched the device's PV energy counter,
+where the strings alone fell 27 % short. Two things follow: below 25 W of solar the device reports its total
+as zero, so PV power falls back to the strings and misses the packs' solar there; and on a stack whose packs
+have no panels, it can read a few watts above the strings. Battery power needs nothing of the kind: the
+battery current it is taken from is the sum of every pack's own, and it matched the device's charge counter.
 
 **On a stack of battery packs, an expansion pack is published by its serial, not by where the device lists
 it.** The device reports each pack in a block of registers, but a block is a slot: the base unit's battery
